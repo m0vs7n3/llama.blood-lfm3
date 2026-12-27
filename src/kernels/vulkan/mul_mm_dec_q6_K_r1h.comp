@@ -1,0 +1,77 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+layout(push_constant, std430) uniform PC { uint c[5]; uint p[10]; uint o[8]; } pc;
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set=0, binding=0) readonly buffer B0 { uint w[]; } b0;
+layout(std430, set=0, binding=1) readonly buffer B1 { vec4 x4[]; } b1;
+layout(std430, set=0, binding=2) writeonly buffer B2 { float y[]; } b2;
+
+vec4 codes4(uint c) {
+  return vec4(float(c & 255u), float((c >> 8) & 255u), float((c >> 16) & 255u), float((c >> 24) & 255u));
+}
+int s8i(uint b) {
+  int v = int(b & 255u);
+  return (v ^ 128) - 128;
+}
+// 32-bit load at an even byte offset (q6_K blocks are 210 bytes, so rows/blocks are 2-byte aligned).
+uint ld32e(uint off) {
+  uint q = off >> 2;
+  uint sh = (off & 2u) * 8u;
+  uint v = b0.w[q] >> sh;
+  if (sh != 0u) v |= b0.w[q + 1u] << 16u;
+  return v;
+}
+
+void main() {
+  uint lane = gl_SubgroupInvocationID;
+  uint warp = gl_SubgroupID;
+  uint warps = gl_NumSubgroups;
+  uint n_in = pc.p[0], n_out = pc.p[1], n_rows = pc.p[2], row_bytes = pc.p[3];
+  uint o0 = (gl_WorkGroupID.x * warps + warp) * 2u;
+  uint wbase = pc.o[0];
+  uint xbase = pc.o[1] >> 4;
+  uint obase = pc.o[2] >> 2;
+
+  // Lane l owns one 4-byte ql word (l = 16*hh + qw) and the matching 4-byte qh word.
+  uint hh = lane >> 4;          // 128-weight half
+  uint qw = lane & 15u;         // ql word within the half
+  uint qh_word = 32u + 8u * hh + (qw & 7u);
+  uint hsh_lo = (qw >= 8u) ? 2u : 0u;
+  uint hsh_hi = hsh_lo + 4u;
+  uint sidx = 8u * hh + (qw >> 2); // scale byte of the low-nibble group; high group is +4
+  // x offsets (in vec4) within the 256-weight block.
+  uint xlo4 = 32u * hh + qw;
+  uint xhi4 = xlo4 + 16u;
+
+  float acc[4];
+  for (int i = 0; i < 4; i++) acc[i] = 0.0;
+  for (uint kb = 0u; kb * 256u < n_in; kb++) {
+    vec4 x0 = b1.x4[xbase + kb * 64u + xlo4];
+    vec4 x1 = b1.x4[xbase + kb * 64u + xhi4];
+    float sx0 = dot(x0, vec4(1.0));
+    float sx1 = dot(x1, vec4(1.0));
+    for (uint f = 0u; f < 2u; f++) {
+      uint b = wbase + (o0 + f) * row_bytes + kb * 210u;
+      uint ql = ld32e(b + 4u * lane);
+      uint qh = ld32e(b + 4u * qh_word);
+      uint dw = b0.w[(b + 208u) >> 2] >> ((b & 2u) * 8u);
+      float d = unpackHalf2x16(dw).x;
+      uint so = b + 192u;
+      uint slo = (b0.w[(so + sidx) >> 2] >> (((so + sidx) & 3u) * 8u)) & 0xFFu;
+      uint shi = (b0.w[(so + sidx + 4u) >> 2] >> (((so + sidx + 4u) & 3u) * 8u)) & 0xFFu;
+      float dlo = d * float(s8i(slo));
+      float dhi = d * float(s8i(shi));
+      uint clo = (ql & 0x0F0F0F0Fu) | (((qh >> hsh_lo) & 0x03030303u) << 4u);
+      uint chi = ((ql >> 4u) & 0x0F0F0F0Fu) | (((qh >> hsh_hi) & 0x03030303u) << 4u);
+      float dc0 = dot(codes4(clo), x0) - 32.0 * sx0;
+      float dc1 = dot(codes4(chi), x1) - 32.0 * sx1;
+      acc[f] += dlo * dc0 + dhi * dc1;
+    }
+  }
+  uint op = obase + o0;
+  for (uint f = 0u; f < 2u; f++) {
+    float s = subgroupAdd(acc[f]);
+    if (gl_SubgroupInvocationID == 0u) b2.y[op + f] = s;
+  }
+}

@@ -1,0 +1,177 @@
+namespace bcpp
+
+priv fn fake_logits(n: u64) -> Vec<f32> {
+    let r = std.rand.seeded(7)
+    let out: Vec<f32> = []
+    for _i in 0u64..n { out.push(r.unit_f32() * 20.0f32 - 10.0f32) }
+    out
+}
+
+test "sampler same seed same tokens" {
+    let a = SampleParams { temperature: 0.8f32, top_k: 40, top_p: 0.95f32, min_p: 0.05f32, repeat_penalty: 1.1f32, repeat_last_n: 64, seed: 42 }
+    let s1 = Sampler.new(a)
+    let s2 = Sampler.new(a)
+    let l = fake_logits(128256)
+    for _i in 0u32..20 {
+        let x = l.clone()
+        let y = l.clone()
+        let t = s1.sample(mut x)?
+        assert t == s2.sample(mut y)?
+        s1.accept(t)
+        s2.accept(t)
+    }
+}
+test "sampler top k zero full vocab" {
+    let a = SampleParams { temperature: 0.8f32, top_k: 0, top_p: 0.95f32, min_p: 0.05f32, repeat_penalty: 1.0f32, repeat_last_n: 64, seed: 42 }
+    let s1 = Sampler.new(a)
+    let l = fake_logits(128256)
+    let y = l.clone()
+    let d = s1.dist(mut y)?
+    assert d.len() > 0 && d.len() <= 128256
+    for _i in 0u32..20 {
+        let x = l.clone()
+        let t = s1.sample(mut x)?
+        let found = false
+        for c in d { if c.id == t && c.p > 0.0f32 { found = true } }
+        assert found
+    }
+}
+test "sampler greedy" {
+    let l: Vec<f32> = [1.0f32, 5.0f32, 5.0f32, -1.0f32]
+    let s = Sampler.new(SampleParams.greedy())
+    assert s.sample(mut l)? == 1
+}
+
+test "sampler penalty counts a repeated token once" {
+    let s = Sampler.new(SampleParams { temperature: 0.0f32, top_k: 0, top_p: 1.0f32, min_p: 0.0f32, repeat_penalty: 2.0f32, repeat_last_n: 64, seed: 0 })
+    s.accept(1)
+    s.accept(1)
+    let l: Vec<f32> = [3.0f32, 8.0f32, 3.5f32, -1.0f32]
+    // 8 / 2 = 4 still wins. Applied twice it would be 2 and token 2 would win.
+    assert s.sample(mut l)? == 1
+}
+test "sampler dist sums to one and respects top k" {
+    let s = Sampler.new(SampleParams { temperature: 0.8f32, top_k: 5, top_p: 1.0f32, min_p: 0.0f32, repeat_penalty: 1.0f32, repeat_last_n: 64, seed: 0 })
+    let l = fake_logits(1000)
+    let c = s.dist(mut l)?
+    assert c.len() == 5
+    let sum = 0.0f32
+    for i in 0u64..5 { sum += c[i].p }
+    assert sum > 0.9999f32 && sum < 1.0001f32
+}
+
+test "sampler top k breaks ties toward the lower id" {
+    let s = Sampler.new(SampleParams { temperature: 1.0f32, top_k: 2, top_p: 1.0f32, min_p: 0.0f32, repeat_penalty: 1.0f32, repeat_last_n: 64, seed: 0 })
+    let l: Vec<f32> = [1.0f32, 5.0f32, 0.0f32, 5.0f32, 5.0f32]
+    let c = s.dist(mut l)?
+    assert c.len() == 2 && c[0].id == 1 && c[1].id == 3
+    assert c[0].p > 0.4999f32 && c[0].p < 0.5001f32
+}
+
+test "sampler top p keeps the token that crosses p" {
+    // Probabilities 0.5, 0.25, 0.125, 0.125 at temperature 1: 0.5 + 0.25 reaches 0.7.
+    let ln2 = std.f32.ln(2.0f32)
+    let l: Vec<f32> = [3.0f32 * ln2, 2.0f32 * ln2, ln2, ln2]
+    let s = Sampler.new(SampleParams { temperature: 1.0f32, top_k: 0, top_p: 0.7f32, min_p: 0.0f32, repeat_penalty: 1.0f32, repeat_last_n: 64, seed: 0 })
+    let c = s.dist(mut l)?
+    assert c.len() == 2 && c[0].id == 0 && c[1].id == 1
+}
+
+test "sampler min p drops tokens under the floor" {
+    // ln(0.3) is about -1.2: logits 0 and -1 stay, -2 goes.
+    let l: Vec<f32> = [-1.0f32, 0.0f32, -2.0f32]
+    let s = Sampler.new(SampleParams { temperature: 0.8f32, top_k: 0, top_p: 1.0f32, min_p: 0.3f32, repeat_penalty: 1.0f32, repeat_last_n: 64, seed: 0 })
+    let c = s.dist(mut l)?
+    assert c.len() == 2 && c[0].id == 1 && c[1].id == 0
+}
+
+test "sampler plain greedy needs no readback" {
+    assert SampleParams.greedy().is_plain_greedy()
+    let p = SampleParams.greedy()
+    p.repeat_penalty = 1.1f32
+    assert !p.is_plain_greedy()
+    p.repeat_penalty = 1.0f32
+    p.temperature = 0.8f32
+    assert !p.is_plain_greedy()
+}
+
+priv fn plain(temperature: f32, top_k: u32, top_p: f32, min_p: f32) -> SampleParams {
+    SampleParams { temperature: temperature, top_k: top_k, top_p: top_p, min_p: min_p, repeat_penalty: 1.0f32, repeat_last_n: 64, seed: 3 }
+}
+
+/// The error message of `dist`, or "none" when it succeeds.
+priv fn dist_error(s: Sampler, mut l: Vec<f32>) -> str {
+    try { let _c = s.dist(mut l)?; "none" } catch { GpuError { message } => message }
+}
+
+test "a banned token is never drawn among 32000 equal winners" {
+    // 32000 equal logits and one token masked the way ignore_eos masks it. The draw sums 32000
+    // probabilities of 1/32000; rounding must never let the masked token win.
+    let l: Vec<f32> = Vec.filled(32001, 0.0f32)
+    let eog: Vec<u32> = [32000u32]
+    ban(mut l, eog)?
+    let s = Sampler.new(plain(1.0f32, 0, 1.0f32, 0.0f32))
+    let y = l.clone()
+    let c = s.dist(mut y)?
+    assert c.len() == 32000
+    let sum = 0.0f64
+    for x in c {
+        assert x.id != 32000 && x.p > 0.0f32
+        sum += x.p.to_f64()
+    }
+    assert sum > 0.99999f64 && sum < 1.00001f64
+    for _i in 0u32..3000 {
+        let x = l.clone()
+        assert s.sample(mut x)? != 32000
+    }
+    // Greedy skips it too, even when its slot is the only one left above the rest.
+    let g: Vec<f32> = [-1.0f32, -std.f32.MAX, -2.0f32]
+    let sg = Sampler.new(SampleParams.greedy())
+    assert sg.sample(mut g)? == 0
+}
+
+test "ban rejects an id outside the logits" {
+    let l: Vec<f32> = [1.0f32, 2.0f32]
+    let bad: Vec<u32> = [2u32]
+    let r = try { ban(mut l, bad)?; "none" } catch { GpuError { message } => message }
+    assert r.contains("outside")
+}
+
+test "the sampler rejects empty, NaN, +Inf, and all-banned logits" {
+    let s = Sampler.new(plain(0.8f32, 40, 0.95f32, 0.05f32))
+    let g = Sampler.new(SampleParams.greedy())
+    let empty: Vec<f32> = []
+    assert dist_error(s, mut empty).contains("no logits")
+    let nan = std.f32.from_bits(0x7FC00000u32)
+    let inf = std.f32.from_bits(0x7F800000u32)
+    let ninf = std.f32.from_bits(0xFF800000u32)
+    let a: Vec<f32> = [1.0f32, nan, 0.5f32]
+    assert dist_error(s, mut a).contains("not finite")
+    let b: Vec<f32> = [1.0f32, inf]
+    assert dist_error(s, mut b).contains("not finite")
+    assert dist_error(g, mut b).contains("not finite")
+    let c: Vec<f32> = [ninf, -std.f32.MAX, ninf]
+    assert dist_error(s, mut c).contains("banned")
+    assert dist_error(g, mut c).contains("banned")
+    // -Inf alone is a ban, not an error.
+    let d: Vec<f32> = [ninf, 0.25f32, ninf]
+    let one = s.dist(mut d)?
+    assert one.len() == 1 && one[0].id == 1 && one[0].p == 1.0f32
+}
+
+test "the penalty skips unknown ids and keeps bans" {
+    let s = Sampler.new(SampleParams { temperature: 1.0f32, top_k: 0, top_p: 1.0f32, min_p: 0.0f32, repeat_penalty: 0.5f32, repeat_last_n: 64, seed: 0 })
+    s.accept(7)
+    s.accept(4_000_000_000)
+    s.accept(1)
+    // Penalty 0.5 doubles a positive logit; on the banned token it must not lift the ban.
+    let l: Vec<f32> = [1.0f32, -std.f32.MAX]
+    let c = s.dist(mut l)?
+    assert c.len() == 1 && c[0].id == 0
+    // A penalty that would overflow stays finite.
+    let t = Sampler.new(SampleParams { temperature: 1.0f32, top_k: 0, top_p: 1.0f32, min_p: 0.0f32, repeat_penalty: 1.0e-30f32, repeat_last_n: 64, seed: 0 })
+    t.accept(0)
+    let big: Vec<f32> = [1.0e30f32, 0.0f32]
+    let d = t.dist(mut big)?
+    assert d.len() == 1 && d[0].id == 0 && d[0].p == 1.0f32
+}

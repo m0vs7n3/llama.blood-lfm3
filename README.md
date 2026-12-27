@@ -1,0 +1,168 @@
+# llama.blood — LFM3 (Vulkan)
+
+A fork of [`llama.blood`](https://github.com/Heman10x-NGU/llama.blood) that adds the
+LiquidAI **LFM3** model family — **LFM3-1.7B**, **LFM3-1.7B-Cyber**, and the **LFM3-2B /
+d1-2B decision model** — to the Blood + Vulkan inference engine.
+
+Everything is pure Blood with thin C bridges (no C++ runtime, no Python in the inference
+path). The original llama.blood Apple Metal engine, CUDA/CPU bridges, multi-agent
+scheduler and tests remain in the tree; all new LFM3 code lives in `src/lfm3*.blood`,
+`src/d1*.blood`, `src/kernels/vulkan/lfm3_*` and `server/lfm3.blood`.
+
+## Highlights
+
+- **Zero-copy weights.** The GGUF file is memory-mapped read-only and imported straight
+  into Vulkan via `VK_EXT_external_memory_host` (fallback: 4 MiB `pread` chunks into the
+  Vulkan buffer). The 1.10 GB Q4_K_M models run at **~1.2 GB peak RSS with ~50 MB
+  anonymous memory**.
+- **Fast Vulkan kernels.** 128×128 vec4-tiled prefill matmuls, q4_K/q6_K single-row
+  decode matmuls, split-K decode attention with K/V sharing (also for sliding-window
+  layers), a replayable per-band decode command buffer, and fused tiny-op kernels
+  (`rms_norm + add_rms_norm`, `swiglu`, `ffn_gate + ffn_up`).
+- **Opt-in Q8_0 KV cache** (`--kv-q8`, Vulkan, head_dim 128): ~1.94× smaller KV, e.g.
+  1,561 → 1,373 MiB peak RSS at 32K context.
+- **Streaming server.** OpenAI `/v1/chat/completions` (+ `/v1/models`) and Anthropic
+  `/v1/messages` (+ `/v1/messages/count_tokens`), incremental SSE, thinking exposed as
+  `reasoning_content` / `thinking` blocks, shared-prefix cache across requests
+  (token-identical to a fresh prefill), and a `/health` endpoint with architecture, ctx,
+  KV bytes and prefix-cache counters.
+- **Built-in verification.** Greedy parity against llama.cpp, template cross-check against
+  BloodLFM, Cyber chat/tool oracle, long-context oracle, replay determinism, and small
+  GLSL tests.
+
+## Models
+
+No model weights are included. All commands take a GGUF path.
+
+| Model | File (Q4_K_M, ~1.10 GB) | What it is |
+|---|---|---|
+| LFM3-1.7B | LiquidAI LFM3-1.7B GGUF | 24-layer hybrid: 13 short-conv + 5 sliding-window + 6 full attention layers, SwiGLU FFN, sandwich RMSNorm, tied embeddings |
+| LFM3-1.7B-Cyber | Cyber fine-tune GGUF | Same architecture; Cyber chat/tool template (`<tool_call>`) |
+| LFM3-2B (d1-2B) | LiquidAI d1-2B GGUF | LFM3-VL-2B backbone post-trained as a decision model: one packed forward pass, calibrated JSON answers (choice / noul / score / number / text / date) |
+
+LiquidAI models are available from the [LiquidAI Hugging Face organisation](https://huggingface.co/LiquidAI)
+and are governed by the LFM Open License v1.0 (`LFM_OPEN_LICENSE.txt`).
+
+## Benchmarks
+
+Apple M5, Vulkan compute (no other GPU process running), official LFM3-1.7B Q4_K_M,
+`bench/bench_lfm3.py` (rounds=3, warmup=1):
+
+| Benchmark | Prefill | Decode | Peak RSS |
+|---|---:|---:|---:|
+| 3,292-token prompt (`shared_3072`), n=32 | 6,853 ms · **480 tok/s** | 325 ms · **98.5 tok/s** | ~1.22 GiB |
+| `Hello`, n=8 | 10 ms | ~74 ms (108 tok/s) | **1,224 MiB** |
+| 4,081-token prompt, n=8 | 8,704 ms · 469 tok/s | 74 ms · 108 tok/s | 1,224 MiB |
+| 40,977-token prompt (`--ctx 49152`), n=2 | 151.2 s · 271 tok/s | 23 ms | 1,750 MiB |
+
+Memory on the 1.10 GB files (peak `VmHWM`, `smaps_rollup` Anonymous ~50 MiB; weights are
+file-backed and reclaimable):
+
+| Run | Peak RSS |
+|---|---:|
+| LFM3-2B d1-2B decision request (93 tokens) | **1,138 MiB** |
+| LFM3-1.7B official / Cyber, ctx 4096 | **1,224 MiB** / **1,223 MiB** |
+| LFM3-1.7B, `--ctx 32768` | 1,561 MiB (FP16 KV) → **1,373 MiB** (`--kv-q8`) |
+
+Decode is dominated by single-row weight streaming (~1.08 GB/token) at the device's
+measured saturation (~125–130 GB/s on this machine); the 3,292-token benchmark includes
+~0.7 ms of attention.
+
+## Build
+
+Requirements: Linux with the [Blood 0.0.22](https://github.com/anomalyco/blood) compiler
+(`blood`), the Vulkan loader (`libvulkan.so.1`) and `glslangValidator` or `glslc`
+(optionally `spirv-val`). If your Blood toolchain needs extra shared libraries, add them
+to `LD_LIBRARY_PATH`.
+
+```sh
+bash tools/build_vulkan.sh                     # compile .comp shaders -> generated vulkan_spirv.h
+blood build bcpp.main --release -o bcpp         # CLI
+blood build llama_blood_server.main --release -o llama-blood-server
+```
+
+The generated `src/kernels/vulkan/vulkan_spirv.h` is not committed. The upstream Metal
+(macOS) and CUDA/CPU bridges are kept in `src/`; the LFM3 Vulkan kernels are Linux/Vulkan.
+
+## Usage
+
+```sh
+# Model inspection
+./bcpp info model.gguf
+
+# Greedy generation (raw prompt) / chat with the LFM3 template
+./bcpp lfm3 model.gguf --prompt "The capital of France is" -n 32 --json
+./bcpp lfm3 model.gguf --chat --prompt "Name three rivers." -n 64
+./bcpp lfm3 model.gguf --chat --no-think --tools tools.json --prompt "Weather in Paris?" -n 128
+./bcpp lfm3 model.gguf --file prompt.txt -n 32 --ctx 4096 --kv-q8 --json
+
+# d1-2B decision model (one pass over a packed set)
+./bcpp d1 d1-2B-Q4_K_M.gguf --request request.json --ctx 4096
+
+# Server (OpenAI + Anthropic compatible, SSE streaming)
+./llama-blood-server model.gguf --port 8080 --ctx 4096
+curl -N http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"Name three rivers."}],"max_tokens":128,"stream":true}'
+curl http://127.0.0.1:8080/health
+```
+
+`request.json` for `d1` is a JSON object with an optional `state` string and a `questions`
+object (e.g. `{"risk":{"type":"choice","instructions":"…","criteria":{"disk":"…"}}}`).
+
+`--json` output includes `tokens`, `prefill_ms`, `decode_ms`, `prefill_tok_s`,
+`decode_tok_s`, `est_decode_gbs`, `model_bytes`, `peak_rss_kib` and `kv_q8`.
+
+## Testing
+
+```sh
+blood check
+blood test src -k lfm3 -k d1 --release      # LFM3 + d1 unit tests
+blood test server -k "LFM3" --release       # LFM3 server tests
+python3 tests/check_lfm3_parity.py MODEL ./bcpp [--oracle oracle.json]   # vs llama-server
+python3 tests/check_lfm3_chat_oracle.py CYBER_MODEL ./bcpp               # embedded Cyber oracle
+python3 tests/check_lfm3_template_crosscheck.py MODEL ./bcpp
+python3 tests/check_lfm3_replay.py MODEL ./bcpp
+python3 tests/check_lfm3_longctx.py MODEL ./bcpp --ctx 4096 --n 8
+```
+
+The parity script checks greedy tokens against a saved llama.cpp oracle, or records one
+with a local `llama-server` (`LLAMA_SERVER` / on `PATH`).
+
+## Repository layout
+
+```text
+src/lfm3.blood, src/lfm3_*.blood     LFM3 graph, cache/checkpoint, chat template, agents
+src/d1*.blood                        d1-2B decision model graph, parsing and calibrated readouts
+src/enc_*.blood, src/kernel_api.blood matmul/ops encoders and kernel contracts
+src/vulkan_bridge.c, src/cpu_bridge.c, src/cuda_bridge.c, src/metal_bridge.m   FFI bridges
+src/kernels/vulkan/                  Vulkan compute shaders (LFM3, d1, generic matmuls/ops)
+src/kernels/cuda, src/kernels/*.metal  upstream CUDA / Metal kernels
+server/                              HTTP server (OpenAI/Anthropic routes, engines, tests)
+bench/                               benchmark harness and baseline measurements
+tests/                               Python oracle/parity/long-context/replay checks
+docs/LFM3.md                         LFM3 architecture, memory, build, server, benchmarks
+```
+
+## Known limits
+
+- Tested on Linux + Vulkan (Apple M5 via Vulkan); other Vulkan GPUs should work but are
+  untested. `--kv-q8` requires `head_dim == 128`. The 128×128 prefill matmul kernels use
+  32 KiB shared memory (the maximum on this device).
+- `--kv-q8` changes attention arithmetic slightly: greedy parity vs llama.cpp is 20/20 on
+  official LFM3-1.7B and 17/20 on Cyber (FP16 default is 20/20 on both). See
+  [`docs/LFM3.md`](docs/LFM3.md).
+- No bundled tokenizer/model weights; prompts are tokenised from GGUF metadata.
+- Server handles one LFM3 request at a time (prefix reuse across sequential requests).
+
+## Credits and license
+
+MIT — see [`LICENSE`](LICENSE) and [`THIRD_PARTY.md`](THIRD_PARTY.md).
+
+- Base engine: [`llama.blood`](https://github.com/Heman10x-NGU/llama.blood) by Hemant
+  (Blood + Metal, llama.cpp in pure Blood).
+- LFM3 template/tokenizer cross-checks reference
+  [`BloodLFM`](https://github.com/shanmukh05/BloodLFM) (MIT).
+- The zero-copy host-memory weight import and Q8_0 KV cache design were inspired by the
+  Dory2 Vulkan work in the same llama.blood family (no code copied).
+- LFM3 / d1-2B model definitions follow LiquidAI's published models; model weights are not
+  included and remain under the LFM Open License v1.0.

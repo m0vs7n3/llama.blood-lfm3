@@ -1,0 +1,48 @@
+/// Tests for the BLAKE3 key chain and SSD checkpoint cache container.
+namespace bcpp
+
+pub test "lfm3 prefix key chains blocks and changes with tokens" {
+    let mid: [u8; 32] = [7u8; 32]
+    let a = lfm3_prefix_key(mid, [1u32, 2, 3])
+    let b = lfm3_prefix_key(mid, [1u32, 2, 3])
+    let c = lfm3_prefix_key(mid, [1u32, 2, 4])
+    let d = lfm3_prefix_key(mid, [1u32, 2, 3, 0])
+    assert a == b
+    assert a != c
+    assert a != d
+    let mid2: [u8; 32] = [8u8; 32]
+    assert lfm3_prefix_key(mid2, [1u32, 2, 3]) != a
+}
+
+pub test "lfm3 cache saves, verifies, and rejects tampering" {
+    provide { GpuSys, std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("lfm3kv")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let key: [u8; 32] = [9u8; 32]
+        let payload: [u8] = [1u8, 2, 3, 4, 5, 6, 7, 8]
+        let saved = lfm3_cache_save(dir, 1_000_000, 0, key, payload)
+        assert saved == "saved"
+        let again = lfm3_cache_save(dir, 1_000_000, 0, key, payload)
+        assert again == "had"
+        let hit = lfm3_cache_load(dir, key)
+        assert hit.hit && hit.payload == [1u8, 2, 3, 4, 5, 6, 7, 8]
+        // wrong key misses
+        let other: [u8; 32] = [10u8; 32]
+        assert !lfm3_cache_load(dir, other).hit
+        // corrupt one byte of the file: load refuses and removes it
+        let full: Vec<u8> = []
+        for x in key { full.push(x) }
+        let hex = std.text.to_hex(full)
+        let shard = hex[0..2].clone()
+        let path = "$dir/$shard/$hex.kv"
+        let raw = std.sys.Fs.read(path)?
+        let bad: Vec<u8> = []
+        for i in 0u64..raw.len() { bad.push(if i == 130u64 { raw[i] ^ 0xFFu8 } else { raw[i] }) }
+        std.sys.Fs.write(path, bad)?
+        let miss = lfm3_cache_load(dir, key)
+        assert !miss.hit
+        assert miss.why == "bad: digest"
+        assert !(std.sys.Fs.exists(path)?)
+    }
+}

@@ -1,0 +1,285 @@
+namespace llama_blood_server
+
+priv const M1: str = "models/l32-1b-q4_0.gguf"
+
+priv fn seen(evs: [Ev]) -> str {
+    let out: str = ""
+    for e in evs {
+        match e {
+            .Text(s) => out.push(s)
+            .Call { name, args } => out.push("[$name $args]")
+            .Think(_) => {}
+        }
+    }
+    out
+}
+
+/// Feeds `parts` as if each were one token, then ends the reply. `|` marks each push.
+priv fn run_filter(mut f: Filter, parts: [str]) -> str {
+    let out: str = ""
+    for p in parts {
+        out.push(seen(f.push(p)))
+        out.push("|")
+    }
+    out.push(seen(f.finish()))
+    out
+}
+
+test "a stop string is found across tokens and its text is not sent" {
+    let f = Filter.new(["END"], ToolStyle.Off, [])
+    assert run_filter(mut f, ["one E", "N", "D two", "three"]) == "one ||||"
+    assert f.hit is .Some("END")
+}
+
+test "text that only looked like a stop string is sent" {
+    let f = Filter.new(["END"], ToolStyle.Off, [])
+    assert run_filter(mut f, ["a E", "N", "x EN"]) == "a ||ENx |EN"
+    assert f.hit is .None
+}
+
+test "the earliest of several stop strings wins" {
+    let f = Filter.new(["zz", "b"], ToolStyle.Off, [])
+    assert run_filter(mut f, ["aabzz"]) == "aa|"
+    assert f.hit is .Some("b")
+}
+
+test "a stop string of several bytes per character is safe" {
+    let f = Filter.new(["é!"], ToolStyle.Off, [])
+    assert run_filter(mut f, ["cafè", "é", "é", "!x"]) == "cafè||é||"
+    assert f.hit is .Some("é!")
+}
+
+test "a tagged tool call is held back and parsed" {
+    let f = Filter.new([], ToolStyle.Tagged, ["add"])
+    let got = run_filter(mut f, ["Sure. <tool", "_call>\n{\"name\": \"add\", ", "\"arguments\": {\"a\": 1}}\n</tool_", "call>", "\n<tool_call>{\"name\":\"add\"}</tool_call>\n"])
+    assert got == "Sure. |||[add {\"a\":1}]|[add {}]|"
+    assert f.calls == 2
+}
+
+test "a malformed tagged call comes back as plain text" {
+    let f = Filter.new([], ToolStyle.Tagged, ["add"])
+    assert run_filter(mut f, ["<tool_call>", "{\"name\": oops}", "</tool_call>"]) == "||<tool_call>{\"name\": oops}</tool_call>|"
+    let g = Filter.new([], ToolStyle.Tagged, ["add"])
+    assert run_filter(mut g, ["<tool_call>", "{\"name\": \"add\", \"argum"]) == "||<tool_call>{\"name\": \"add\", \"argum"
+    assert f.calls == 0 && g.calls == 0
+}
+
+test "a bare tool call is parsed at the end of the reply" {
+    let f = Filter.new([], ToolStyle.Bare, ["add"])
+    assert run_filter(mut f, ["{\"name\": \"add\", ", "\"parameters\": {\"a\": \"x\"}}"]) == "||[add {\"a\":\"x\"}]"
+    let two = Filter.new([], ToolStyle.Bare, ["add"])
+    assert run_filter(mut two, ["<|python_tag|>", "{\"name\": \"add\"}; {\"name\": \"add\"}"]) == "||[add {}][add {}]"
+    assert two.calls == 2
+}
+
+test "a bare reply that is no known call stays text" {
+    for t in ["{\"name\": \"other\"}", "{\"name\": \"add\"} and more", "{\"name\": \"add\", \"parameters\": 3}", "{\"a\": 1}", "{"] {
+        let f = Filter.new([], ToolStyle.Bare, ["add"])
+        assert run_filter(mut f, [t.clone()]) == "|$t"
+        assert f.calls == 0
+    }
+    let plain = Filter.new([], ToolStyle.Bare, ["add"])
+    assert run_filter(mut plain, ["Hi", " {\"name\": \"add\"}"]) == "Hi| {\"name\": \"add\"}|"
+}
+
+test "JSON for templates is laid out like Python's" {
+    let v = std.json.Value.parse("{\"a\":[1,2.5,\"x\\n\"],\"b\":{},\"c\":[],\"d\":null}")?
+    assert json_text(v, 0) == "{\"a\": [1, 2.5, \"x\\n\"], \"b\": {}, \"c\": [], \"d\": null}"
+    assert json_text(v, 4) == "{\n    \"a\": [\n        1,\n        2.5,\n        \"x\\n\"\n    ],\n    \"b\": {},\n    \"c\": [],\n    \"d\": null\n}"
+}
+
+test "identical prompts keep one private token each" {
+    let p: Vec<u32> = [1u32, 2, 3, 4]
+    let (picked, share) = plan_group([p.clone(), p.clone(), p.clone()], 16, 256)
+    assert picked.len() == 3 && share == 3
+    // One prompt is the start of another.
+    let (_a, s2) = plan_group([[1u32, 2, 3, 4, 5], [1u32, 2]], 16, 256)
+    assert s2 == 1
+    // A prompt of one token shares nothing.
+    let (_b, s3) = plan_group([[7u32], [7u32]], 16, 256)
+    assert s3 == 0
+}
+
+test "a group takes only requests whose private part is short" {
+    let a: Vec<u32> = [i for i in 0u32..100]
+    let far: Vec<u32> = [i + 500 for i in 0u32..100]
+    let near = a.clone()
+    near[95] = 9999
+    let (picked, share) = plan_group([a.clone(), far, near.clone()], 16, 10)
+    assert picked == [0u64, 2] && share == 95
+    let (one, _s) = plan_group([a.clone(), near.clone()], 1, 10)
+    assert one == [0u64]
+    assert can_join(near, a.view_of()[0..95], 10)
+    assert !can_join(near, a.view_of()[0..80], 10)
+    assert !can_join(a.view_of()[0..95], a.view_of()[0..95], 10)
+    assert !can_join(near, a.view_of()[0..99], 10)
+}
+
+priv fn verdict(host: Option<str>, origin: Option<str>, post: bool, ct: Option<str>) -> u16 {
+    let a = Access { port: 8080, origins: ["https://ok.test"] }
+    match refuse(a, host, origin, post, ct) {
+        .Some(r) => r.status
+        .None => 200
+    }
+}
+
+test "Host, Origin, and Content-Type are checked" {
+    assert verdict(.Some("127.0.0.1:8080"), .None, false, .None) == 200
+    assert verdict(.Some("LocalHost:8080"), .None, false, .None) == 200
+    for h in ["evil.test", "evil.test:8080", "127.0.0.1", "127.0.0.1:8081", "127.0.0.1:8080.evil.test", ""] {
+        assert verdict(.Some(h.clone()), .None, false, .None) == 403
+    }
+    assert verdict(.None, .None, false, .None) == 403
+    assert verdict(.Some("localhost:8080"), .Some("https://evil.test"), false, .None) == 403
+    assert verdict(.Some("localhost:8080"), .Some("null"), false, .None) == 403
+    assert verdict(.Some("localhost:8080"), .Some("https://ok.test"), false, .None) == 200
+    assert verdict(.Some("localhost:8080"), .None, true, .Some("application/json; charset=utf-8")) == 200
+    assert verdict(.Some("localhost:8080"), .None, true, .Some("text/plain")) == 415
+    assert verdict(.Some("localhost:8080"), .None, true, .None) == 415
+}
+
+priv fn host_1b() -> Host needs { std.sys.Fs } fails { bcpp.GpuError } {
+    Host { tok: bcpp.Tokenizer.from_file(M1)?, style: bcpp.ChatStyle.Llama3, model: "m", no_think: false, ctx: 512, widest: 128 }
+}
+
+/// The refusal message for a body, or "ok".
+priv fn openai_says(h: Host, body: str) -> str {
+    try { let _a = openai_ask(h, parse_body(std.bytes.of_str(body))?, 1)?; "ok" } catch { Refused { message, .. } => message }
+}
+
+priv fn anthropic_says(h: Host, body: str) -> str {
+    try { let _a = anthropic_ask(h, parse_body(std.bytes.of_str(body))?, 1, false)?; "ok" } catch { Refused { message, .. } => message }
+}
+
+test "bad request bodies are refused with a reason" {
+    provide { std.sys.Host } {
+        let h = host_1b()?
+        let user = "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]"
+        assert openai_says(h, "{$user}") == "ok"
+        assert openai_says(h, "{$user,\"temperature\":null,\"stop\":[\"a\",\"b\"],\"seed\":-1,\"unknown\":{}}") == "ok"
+        assert openai_says(h, "{") == "the body is not valid JSON"
+        assert openai_says(h, "[]") == "the body must be a JSON object"
+        assert openai_says(h, "{}") == "messages is missing"
+        assert openai_says(h, "{\"messages\":[]}") == "messages must not be empty"
+        assert openai_says(h, "{\"messages\":[3]}") == "role is missing"
+        for extra in ["\"max_tokens\":0", "\"max_tokens\":-1", "\"max_tokens\":1.5", "\"max_tokens\":99999999999999999999", "\"temperature\":-1", "\"temperature\":1e999", "\"temperature\":\"x\"", "\"top_p\":2", "\"top_k\":-1", "\"stop\":[1]", "\"stop\":{}", "\"n\":2", "\"stream\":1", "\"tools\":3", "\"tools\":[{}]"] {
+            assert openai_says(h, "{$user,$extra}") != "ok"
+        }
+        assert openai_says(h, "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{}}]}]}").contains("image_url is not supported")
+        assert anthropic_says(h, "{\"max_tokens\":5,$user}") == "ok"
+        assert anthropic_says(h, "{$user}") == "max_tokens is missing"
+        assert anthropic_says(h, "{\"max_tokens\":5,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\"}]}]}").contains("image is not supported")
+        let long: str = ""
+        for _i in 0u64..600 { long.push(" word") }
+        let msg = openai_says(h, "{\"messages\":[{\"role\":\"user\",\"content\":\"$long\"}]}")
+        assert msg.contains("tokens, more than the context size of 512")
+    }
+}
+
+test "both APIs build the same prompt for the same conversation" {
+    provide { std.sys.Host } {
+        let h = host_1b()?
+        let o = openai_ask(h, parse_body(std.bytes.of_str("{\"messages\":[{\"role\":\"system\",\"content\":\"Be brief.\"},{\"role\":\"user\",\"content\":\"Weather?\"},{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"1\",\"type\":\"function\",\"function\":{\"name\":\"w\",\"arguments\":\"{\\\"c\\\":\\\"Rome\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"1\",\"content\":\"sunny\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"w\",\"description\":\"d\",\"parameters\":{\"type\":\"object\"}}}]}"))?, 1)?
+        let a = anthropic_ask(h, parse_body(std.bytes.of_str("{\"max_tokens\":9,\"system\":[{\"type\":\"text\",\"text\":\"Be brief.\"}],\"messages\":[{\"role\":\"user\",\"content\":\"Weather?\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"1\",\"name\":\"w\",\"input\":{\"c\":\"Rome\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"1\",\"content\":\"sunny\"}]}],\"tools\":[{\"name\":\"w\",\"description\":\"d\",\"input_schema\":{\"type\":\"object\"}}]}"))?, 1, false)?
+        assert o.prompt == a.prompt
+        assert o.tools == ToolStyle.Bare && o.names == ["w"]
+    }
+}
+
+/// Every JSON value in a stream body, one per `data:` line.
+priv fn stream_json(r: Reply) -> Vec<std.json.Value> fails { std.json.Bad, std.Malformed } {
+    let out: Vec<std.json.Value> = []
+    for line in (r.out.to_str()?).lines() {
+        if line.starts_with("data: {") { out.push(std.json.Value.parse(line[6..line.len()].clone())?) }
+    }
+    out
+}
+
+priv fn text_at(v: std.json.Value, path: [str]) -> str {
+    let cur = v.clone()
+    for p in path {
+        if cur.is_array() { cur = cur.at(std.num.parse_u64(p) ?? 0) ?? std.json.Value.Null } else { cur = cur.get(p) ?? std.json.Value.Null }
+    }
+    cur.as_str() ?? cur.encode()
+}
+
+test "OpenAI replies have the documented shape" {
+    let r = Reply.new(Api.OpenAi, true, true, "t", "m\"x", 7, 5)
+    r.begin()
+    r.event(Ev.Text("a\"\n"))
+    r.event(Ev.Call { name: "f", args: "{\"x\":1}" })
+    r.made = 3
+    r.end(Finish.Stop)
+    let v = stream_json(r)?
+    assert v.len() == 5
+    assert text_at(v[0], ["choices", "0", "delta", "role"]) == "assistant"
+    assert text_at(v[1], ["choices", "0", "delta", "content"]) == "a\"\n"
+    assert text_at(v[2], ["choices", "0", "delta", "tool_calls", "0", "function", "arguments"]) == "{\"x\":1}"
+    assert text_at(v[3], ["choices", "0", "finish_reason"]) == "tool_calls"
+    assert text_at(v[4], ["usage", "total_tokens"]) == "8" && text_at(v[4], ["model"]) == "m\"x"
+    assert r.out.to_str()?.ends_with("data: [DONE]\n\n")
+    let one = Reply.new(Api.OpenAi, false, false, "t", "m", 7, 5)
+    one.begin()
+    one.event(Ev.Text("hi"))
+    one.end(Finish.Length)
+    let j = std.json.Value.parse(one.out.to_str()?)?
+    assert text_at(j, ["choices", "0", "message", "content"]) == "hi"
+    assert text_at(j, ["choices", "0", "finish_reason"]) == "length"
+}
+
+test "Anthropic replies have the documented shape" {
+    let r = Reply.new(Api.Anthropic, true, false, "t", "m", 7, 5)
+    r.begin()
+    r.event(Ev.Text("a"))
+    r.event(Ev.Text("b"))
+    r.event(Ev.Call { name: "f", args: "{}" })
+    r.end(Finish.Stop)
+    let kinds: Vec<str> = [text_at(v, ["type"]) for v in stream_json(r)?]
+    assert kinds == ["message_start", "content_block_start", "content_block_delta", "content_block_delta", "content_block_stop", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop"]
+    let one = Reply.new(Api.Anthropic, false, false, "t", "m", 7, 5)
+    one.event(Ev.Text("a"))
+    one.event(Ev.Call { name: "f", args: "{\"x\":1}" })
+    one.end(Finish.StopString("Z"))
+    let j = std.json.Value.parse(one.out.to_str()?)?
+    assert text_at(j, ["stop_reason"]) == "stop_sequence" && text_at(j, ["stop_sequence"]) == "Z"
+    assert text_at(j, ["content", "1", "input", "x"]) == "1"
+}
+
+test "thinking is its own field in both APIs" {
+    let r = Reply.new(Api.OpenAi, true, false, "t", "m", 7, 5)
+    r.begin()
+    r.event(Ev.Think("plan "))
+    r.event(Ev.Think("step"))
+    r.event(Ev.Text("hi"))
+    r.end(Finish.Stop)
+    let v = stream_json(r)?
+    assert text_at(v[1], ["choices", "0", "delta", "reasoning_content"]) == "plan "
+    assert text_at(v[2], ["choices", "0", "delta", "reasoning_content"]) == "step"
+    assert text_at(v[3], ["choices", "0", "delta", "content"]) == "hi"
+    let one = Reply.new(Api.OpenAi, false, false, "t", "m", 7, 5)
+    one.event(Ev.Think("plan"))
+    one.event(Ev.Text("hi"))
+    one.end(Finish.Stop)
+    let j = std.json.Value.parse(one.out.to_str()?)?
+    assert text_at(j, ["choices", "0", "message", "reasoning_content"]) == "plan"
+    assert text_at(j, ["choices", "0", "message", "content"]) == "hi"
+    let a = Reply.new(Api.Anthropic, true, false, "t", "m", 7, 5)
+    a.begin()
+    a.event(Ev.Think("plan"))
+    a.event(Ev.Text("hi"))
+    a.end(Finish.Stop)
+    let kinds: Vec<str> = [text_at(v, ["type"]) for v in stream_json(a)?]
+    assert kinds == ["message_start", "content_block_start", "content_block_delta", "content_block_stop", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop"]
+    let ae = stream_json(a)?
+    assert text_at(ae[1], ["content_block", "type"]) == "thinking"
+    assert text_at(ae[2], ["delta", "thinking"]) == "plan"
+    assert text_at(ae[3], ["index"]) == "0"
+    assert text_at(ae[4], ["content_block", "type"]) == "text" && text_at(ae[4], ["index"]) == "1"
+    let aone = Reply.new(Api.Anthropic, false, false, "t", "m", 7, 5)
+    aone.event(Ev.Think("plan"))
+    aone.event(Ev.Text("hi"))
+    aone.end(Finish.Stop)
+    let aj = std.json.Value.parse(aone.out.to_str()?)?
+    assert text_at(aj, ["content", "0", "type"]) == "thinking" && text_at(aj, ["content", "0", "thinking"]) == "plan"
+    assert text_at(aj, ["content", "1", "type"]) == "text" && text_at(aj, ["content", "1", "text"]) == "hi"
+}

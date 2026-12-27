@@ -1,0 +1,99 @@
+namespace bcpp
+
+priv const KM1: str = "models/l32-1b-q4_0.gguf"
+
+/// 600 ordinary token ids, BOS first.
+priv fn kv_prompt() -> Vec<u32> {
+    let ids: Vec<u32> = [128000u32]
+    for i in 1u32..600u32 { ids.push(1000 + (i * 7919) % 20000) }
+    ids
+}
+
+priv fn buf_bytes(b: Buf, len: u64) -> Vec<u8> needs { GpuSys } fails { GpuError } {
+    let out: Vec<u8> = Vec.filled(len, 0u8)
+    b.read(0, mut out)?
+    out
+}
+
+priv fn exported(g: Gpu, gr: Graph, at: u32, n: u32) -> Vec<u8> needs { GpuSys } fails { GpuError } {
+    let len = gr.kv_bytes(n)
+    let b = g.buffer(len)?
+    defer b.release()
+    gr.export_block(at, n, b)?
+    buf_bytes(b, len)?
+}
+
+test "Buf.copy_from copies inside both ranges and refuses outside them" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let a = g.buffer(64)?
+        let b = g.buffer(64)?
+        let src: Vec<u8> = [i.to_u8() for i in 0u64..64u64]
+        a.write(0, src)?
+        b.copy_from(8, a, 16, 32)?
+        let got = buf_bytes(b, 64)?
+        assert got[8] == 16u8 && got[39] == 47u8 && got[7] == 0u8 && got[40] == 0u8
+        let far = try { b.copy_from(40, a, 0, 32)?; "none" } catch { GpuError { message } => message }
+        assert far.contains("destination")
+        let past = try { b.copy_from(0, a, 48, 32)?; "none" } catch { GpuError { message } => message }
+        assert past.contains("source")
+        let wrap = try { b.copy_from(1, a, 0, std.u64.MAX)?; "none" } catch { GpuError { message } => message }
+        assert wrap != "none"
+        assert disk_free(".")? > 0
+        a.release()
+        b.release()
+    }
+}
+
+test "a block exported from one graph imports byte for byte into another" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let m = Model.open(g, KM1)?
+        let ids = kv_prompt()
+        let a = Graph.open(g, m, 1024, 8, 1)?
+        a.prefill(ids[0..600])?
+        // 1B: 16 layers, 8 KV heads, head_dim 64: 256 * 16 * 2 * 8 * 64 * 2 bytes.
+        assert a.kv_bytes(256) == 8_388_608
+        let b0 = exported(g, a, 0, 256)?
+        let b1 = exported(g, a, 256, 256)?
+        assert b0 != b1
+        let src = g.buffer(100 + a.kv_bytes(256))?
+        src.write(100, b0)?
+        let b = Graph.open(g, m, 1024, 8, 1)?
+        b.import_block(0, 256, src, 100)?
+        assert b.prefix_len == 256
+        assert exported(g, b, 0, 256)? == b0
+        // The rest computed on top of an imported block equals the cold run, bit for bit.
+        b.prefill(ids[256..600])?
+        assert exported(g, b, 256, 256)? == b1
+        let ta = a.decode_step([ids[599]], [600u32], [1u32], 1)?
+        let tb = b.decode_step([ids[599]], [600u32], [1u32], 1)?
+        assert ta == tb
+        src.release()
+    }
+}
+
+test "export and import refuse ranges outside the cache" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let m = Model.open(g, KM1)?
+        let gr = Graph.open(g, m, 512, 8, 1)?
+        gr.prefill(kv_prompt()[0..300])?
+        let dst = g.buffer(gr.kv_bytes(256))?
+        let past = try { gr.export_block(256, 256, dst)?; "none" } catch { GpuError { message } => message }
+        assert past.contains("outside")
+        let empty = try { gr.export_block(0, 0, dst)?; "none" } catch { GpuError { message } => message }
+        assert empty != "none"
+        // Import only at the end of the cache, and only inside its capacity.
+        let gap = try { gr.import_block(0, 256, dst, 0)?; "none" } catch { GpuError { message } => message }
+        assert gap.contains("does not fit")
+        let over = try { gr.import_block(300, 256, dst, 0)?; "none" } catch { GpuError { message } => message }
+        assert over.contains("does not fit")
+        // A source too short for the block fails and leaves the cache as it was.
+        gr.truncate(256)?
+        let short = try { gr.import_block(256, 256, dst, 64)?; "none" } catch { GpuError { message } => message }
+        assert short.contains("source")
+        assert gr.prefix_len == 256
+        dst.release()
+    }
+}

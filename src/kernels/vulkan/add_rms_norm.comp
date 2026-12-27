@@ -1,0 +1,67 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+layout(push_constant, std430) uniform PC { uint c[5]; uint p[10]; uint o[8]; } pc;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set=0, binding=0) buffer B0 { vec4 v[]; } b0;       // x, updated in place
+layout(std430, set=0, binding=1) readonly buffer B1 { vec4 v[]; } b1; // residual
+layout(std430, set=0, binding=2) readonly buffer B2 { vec4 v[]; } b2; // weight
+layout(std430, set=0, binding=3) writeonly buffer B3 { vec4 v[]; } b3; // out
+
+shared float sh[8];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint lane = gl_SubgroupInvocationID;
+  uint warp = gl_SubgroupID;
+  uint nwarp = gl_NumSubgroups;
+  uint row = gl_WorkGroupID.x;
+  uint nrows = pc.p[0], n_embd = pc.p[1];
+  float eps = uintBitsToFloat(pc.p[2]);
+  if (row >= nrows) return;
+  uint n4 = n_embd >> 2;
+  uint xbase = pc.o[0] >> 4;
+  uint rbase = pc.o[1] >> 4;
+  uint wbase = pc.o[2] >> 4;
+  uint obase = pc.o[3] >> 4;
+  uint roff = row * n4;
+  // Up to two vec4 per thread (n_embd <= 2048): keep the added values in registers
+  // instead of re-reading x from memory in the normalize pass.
+  float sum = 0.0;
+  vec4 v0 = vec4(0.0), v1 = vec4(0.0);
+  bool fast = n4 <= 512u;
+  if (fast) {
+    if (tid < n4) {
+      v0 = b0.v[xbase + roff + tid] + b1.v[rbase + roff + tid];
+      b0.v[xbase + roff + tid] = v0;
+      sum += dot(v0, v0);
+    }
+    if (tid + 256u < n4) {
+      v1 = b0.v[xbase + roff + tid + 256u] + b1.v[rbase + roff + tid + 256u];
+      b0.v[xbase + roff + tid + 256u] = v1;
+      sum += dot(v1, v1);
+    }
+  } else {
+    for (uint i = tid; i < n4; i += 256u) {
+      vec4 v = b0.v[xbase + roff + i] + b1.v[rbase + roff + i];
+      b0.v[xbase + roff + i] = v;
+      sum += dot(v, v);
+    }
+  }
+  float ws = subgroupAdd(sum);
+  if (lane == 0u) sh[warp] = ws;
+  barrier();
+  float total = 0.0;
+  for (uint i = 0u; i < nwarp; i++) total += sh[i];
+  float inv = inversesqrt(total / float(n_embd) + eps);
+  if (fast) {
+    if (tid < n4) b3.v[obase + roff + tid] = v0 * inv * b2.v[wbase + tid];
+    if (tid + 256u < n4) b3.v[obase + roff + tid + 256u] = v1 * inv * b2.v[wbase + tid + 256u];
+  } else {
+    for (uint i = tid; i < n4; i += 256u) {
+      vec4 v = b0.v[xbase + roff + i];
+      vec4 g = b2.v[wbase + i];
+      b3.v[obase + roff + i] = v * inv * g;
+    }
+  }
+}

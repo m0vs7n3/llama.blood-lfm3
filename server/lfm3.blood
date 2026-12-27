@@ -1,0 +1,706 @@
+/// The HTTP routes and engine for LFM3-1.7B and LFM3-1.7B-Cyber. One Lfm3Graph runs one request at
+/// a time, replacing one prefill chunk or one decode token per pull so the engine mutex is free
+/// between steps. Chat prompts use the Cyber template; replies split thinking, visible content,
+/// and XML tool calls, and streaming emits visible content as tokens arrive.
+namespace llama_blood_server
+
+priv const LF_WRITE_MAX: u64 = 32_768
+priv const LF_MAX_LIVE: u64 = 256
+priv const LF_PREFILL_CHUNK: u64 = 256
+
+priv const LF_HEALTH: u32 = 0
+priv const LF_MODELS: u32 = 1
+priv const LF_CHAT: u32 = 2
+priv const LF_MESSAGES: u32 = 3
+priv const LF_COUNT: u32 = 4
+priv const LF_PREFLIGHT: u32 = 5
+priv const LF_PREFLIGHTS: u32 = 4
+
+priv const LF_THINK_OPEN: str = "<think>"
+priv const LF_THINK_CLOSE: str = "</think>"
+priv const LF_TOOL_OPEN: str = "<tool_call>"
+priv const LF_TOOL_CLOSE: str = "</tool_call>"
+priv const LF_IM_END: str = "<|im_end|>"
+
+priv const LFS_START: u64 = 0
+priv const LFS_THINK: u64 = 1
+priv const LFS_BODY: u64 = 2
+
+/// Incremental parser for streaming LFM3 replies. Thinking is emitted as `Ev.Think` as it
+/// arrives (held back only while it could still be the closing marker), partial stop/tag
+/// markers are held back, complete tool-call blocks are parsed, and text pieces are trimmed
+/// the same way `bcpp.lfm3_parse_reply_from` does.
+pub struct Lfm3Stream {
+    pub enable_thinking: bool
+    priv stage: u64
+    priv buf: str
+    priv in_call: bool
+    priv call_buf: str
+    priv piece_emitted: bool
+    priv had_text_piece: bool
+    priv pending_ws: str
+}
+
+pub fn Lfm3Stream.new(enable_thinking: bool) -> Lfm3Stream {
+    Lfm3Stream {
+        enable_thinking: enable_thinking, stage: LFS_START, buf: "", in_call: false, call_buf: "",
+        piece_emitted: false, had_text_piece: false, pending_ws: "",
+    }
+}
+
+priv fn lfs_find(s: str, sub: str) -> Option<u64> {
+    if (try s.find(sub)) is .Ok(i) { .Some(i) } else { .None }
+}
+
+/// Length of the longest non-empty suffix of `s` that is a prefix of `mark`, up to `mark.len()`.
+priv fn lfs_suffix_prefix(s: str, mark: str) -> u64 {
+    let k = std.num.min(s.len(), mark.len())
+    while k > 0 {
+        let same = true
+        for i in 0u64..k {
+            if s.byte(s.len() - k + i) != mark.byte(i) { same = false; break }
+        }
+        if same { return k }
+        k -= 1
+    }
+    0
+}
+
+priv fn lfs_finalize(mut st: Lfm3Stream) {
+    if st.piece_emitted { st.had_text_piece = true }
+    st.piece_emitted = false
+    st.pending_ws = ""
+}
+
+/// Adds safe body text, dropping leading/trailing whitespace of each text piece while keeping
+/// internal whitespace. `out` receives only newly emitted visible text.
+priv fn lfs_text(mut st: Lfm3Stream, s: str, mut out: str) {
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let c = s.byte(i)
+        let ws = c == 32 || c == 10 || c == 13 || c == 9
+        let j = i + 1
+        while j < n {
+            let cj = s.byte(j)
+            let wsj = cj == 32 || cj == 10 || cj == 13 || cj == 9
+            if wsj != ws { break }
+            j += 1
+        }
+        if ws {
+            st.pending_ws.push(s[i..j].clone())
+        } else {
+            if !st.pending_ws.is_empty() {
+                if st.piece_emitted { out.push(st.pending_ws.clone()) }
+                st.pending_ws = ""
+            }
+            if !st.piece_emitted {
+                if st.had_text_piece { out.push("\n\n") }
+                st.piece_emitted = true
+            }
+            out.push(s[i..j].clone())
+        }
+        i = j
+    }
+}
+
+priv fn lfs_emit_piece(mut st: Lfm3Stream, s: str, mut out: str) {
+    lfs_finalize(mut st)
+    if s.is_empty() { return }
+    if st.had_text_piece { out.push("\n\n") }
+    out.push(s)
+    st.had_text_piece = true
+}
+
+priv fn lfs_block(mut st: Lfm3Stream, block: str, mut out: str, mut evs: Vec<Ev>) {
+    let rep = bcpp.lfm3_parse_reply_from(block, false)
+    if rep.tool_names.len() > 0 {
+        if !out.is_empty() {
+            evs.push(Ev.Text(out.clone()))
+            out = ""
+        }
+        for k in 0u64..rep.tool_names.len() {
+            evs.push(Ev.Call { name: rep.tool_names[k].clone(), args: rep.tool_args_json[k].clone() })
+        }
+    } else {
+        lfs_emit_piece(mut st, rep.content.clone(), mut out)
+    }
+}
+
+/// Feeds decoded text to the streaming parser and returns the events it can emit now.
+pub fn Lfm3Stream.push(mut st: Lfm3Stream, text: str) -> Vec<Ev> {
+    st.buf.push(text.clone())
+    let out: str = ""
+    let evs: Vec<Ev> = []
+    while true {
+        if st.stage == LFS_START {
+            // `lfm3_parse_reply_from` trims the whole reply before looking for markers.
+            while !st.buf.is_empty() {
+                let c = st.buf.byte(0)
+                if c == 32 || c == 10 || c == 13 || c == 9 {
+                    st.buf = st.buf[1..st.buf.len()].clone()
+                } else {
+                    break
+                }
+            }
+            if st.buf.is_empty() { break }
+            if st.enable_thinking {
+                st.stage = LFS_THINK
+                continue
+            }
+            if st.buf.starts_with(LF_THINK_CLOSE) {
+                st.buf = st.buf[LF_THINK_CLOSE.len()..].clone()
+                st.stage = LFS_BODY
+                continue
+            }
+            if st.buf.starts_with(LF_THINK_OPEN) {
+                st.buf = st.buf[LF_THINK_OPEN.len()..].clone()
+                st.stage = LFS_THINK
+                continue
+            }
+            if LF_THINK_OPEN.starts_with(st.buf) || LF_THINK_CLOSE.starts_with(st.buf) { break }
+            st.stage = LFS_BODY
+            continue
+        }
+        if st.stage == LFS_THINK {
+            if lfs_find(st.buf, LF_THINK_CLOSE) is .Some(at) {
+                if at > 0 { evs.push(Ev.Think(st.buf[0..at].clone())) }
+                st.buf = st.buf[at + LF_THINK_CLOSE.len()..].clone()
+                st.stage = LFS_BODY
+                continue
+            }
+            let keep = lfs_suffix_prefix(st.buf, LF_THINK_CLOSE)
+            let safe_end = st.buf.len() - keep
+            if safe_end > 0 {
+                evs.push(Ev.Think(st.buf[0..safe_end].clone()))
+                st.buf = st.buf[safe_end..].clone()
+            }
+            break
+        }
+        // Body of the reply.
+        if st.in_call {
+            if lfs_find(st.buf, LF_TOOL_CLOSE) is .Some(at) {
+                let end = at + LF_TOOL_CLOSE.len()
+                let block = st.call_buf.clone()
+                block.push(st.buf[0..end].clone())
+                st.buf = st.buf[end..].clone()
+                st.in_call = false
+                st.call_buf = ""
+                lfs_block(mut st, block, mut out, mut evs)
+                continue
+            }
+            st.call_buf.push(st.buf.clone())
+            st.buf = ""
+            break
+        }
+        if lfs_find(st.buf, LF_TOOL_OPEN) is .Some(at) {
+            let before = st.buf[0..at].clone()
+            st.buf = st.buf[at + LF_TOOL_OPEN.len()..].clone()
+            if !before.is_empty() { lfs_text(mut st, before, mut out) }
+            lfs_finalize(mut st)
+            st.in_call = true
+            st.call_buf = LF_TOOL_OPEN.clone()
+            continue
+        }
+        let keep = std.num.max(lfs_suffix_prefix(st.buf, LF_TOOL_OPEN), lfs_suffix_prefix(st.buf, LF_IM_END))
+        let cut = st.buf.len() - keep
+        if cut > 0 {
+            let safe = st.buf[0..cut].clone()
+            st.buf = st.buf[cut..].clone()
+            lfs_text(mut st, safe, mut out)
+        }
+        break
+    }
+    if !out.is_empty() { evs.push(Ev.Text(out)) }
+    evs
+}
+
+/// Flushes the streaming parser at the end of generation.
+pub fn Lfm3Stream.finish(mut st: Lfm3Stream) -> Vec<Ev> {
+    let out: str = ""
+    let evs: Vec<Ev> = []
+    if st.stage == LFS_START {
+        if !st.enable_thinking && !st.buf.is_empty() && !st.buf.starts_with(LF_THINK_OPEN) && !st.buf.starts_with(LF_THINK_CLOSE) {
+            lfs_emit_piece(mut st, st.buf.trim().clone(), mut out)
+            st.buf = ""
+        }
+    } else if st.stage == LFS_THINK {
+        if !st.buf.is_empty() { evs.push(Ev.Think(st.buf.clone())) }
+        st.buf = ""
+    } else {
+        if st.in_call {
+            let block = st.call_buf.clone()
+            st.in_call = false
+            st.call_buf = ""
+            lfs_block(mut st, block, mut out, mut evs)
+        }
+        if !st.buf.is_empty() {
+            if st.buf == LF_IM_END {
+                st.buf = ""
+            } else {
+                let safe = st.buf.clone()
+                st.buf = ""
+                lfs_text(mut st, safe, mut out)
+            }
+        }
+        lfs_finalize(mut st)
+    }
+    if !out.is_empty() { evs.push(Ev.Text(out)) }
+    evs
+}
+
+pub struct Lfm3Gen {
+    pub id: u64
+    pub phase: Phase
+    pub prompt: Vec<u32>
+    pub limit: u32
+    pub stops: Vec<str>
+    pub enable_thinking: bool
+    pub sampler: Option<bcpp.Sampler>
+    pub dec: bcpp.Utf8Decoder
+    pub reply: Reply
+    pub raw: str
+    pub sent: u64
+    priv started: bool
+    priv prefill_at: u64
+    priv last_fed: bool
+    priv pos: u32
+    priv count: u64
+    priv feed_tok: u32
+    priv need_step: bool
+    priv filter: Filter
+    priv stream: Lfm3Stream
+}
+
+pub struct Lfm3Engine {
+    pub host: Host
+    pub gens: Vec<Lfm3Gen>
+    pub steps: u64
+    pub boot: u64
+    priv gr: bcpp.Lfm3Graph
+    /// Exact zero state of the fresh graph, restored before each prompt.
+    priv initial: Vec<u8>
+    /// Snapshot of the graph after prefilling `cache_toks` (the last request's prompt minus its
+    /// final token). A new prompt that starts with all of `cache_toks` resumes from here instead
+    /// of re-prefilling the shared prefix; the imported state is exact, so tokens are unchanged.
+    priv cache_toks: Vec<u32>
+    priv cache_state: Vec<u8>
+    pub cache_hits: u64
+    pub cache_tokens: u64
+    /// Bytes of the full-attention + sliding-window KV caches for the configured context.
+    pub kv_bytes: u64
+}
+
+pub fn Lfm3Engine.open(path: str, ctx: u32, no_think: bool) -> Lfm3Engine needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
+    let g = bcpp.Gpu.open()?
+    let m = bcpp.Lfm3Model.open(g, path)?
+    let tok = bcpp.Tokenizer.from_head(m.head)?
+    tok.check_model(m.config.n_vocab)?
+    let most = std.num.min(ctx, m.context_length)
+    let gr = bcpp.Lfm3Graph.open(g, m, most)?
+    gr.set_eog(tok.eog)?
+    let initial = gr.export_state()?
+    let widest: u64 = 1
+    for t in tok.vocab { widest = std.num.max(widest, t.len()) }
+    let n_full: u64 = 0
+    let n_swa: u64 = 0
+    for ly in m.layers { if ly.kind == bcpp.LFM3_FULL { n_full += 1 } else if ly.kind == bcpp.LFM3_SWA { n_swa += 1 } }
+    let gd = m.config.kv_heads.to_u64() * m.config.head_dim.to_u64()
+    let full_layer_bytes = most.to_u64() * gd * 2
+    let swa_layer_bytes = (m.sliding_window * 2u32).to_u64() * gd * 2
+    let kv_bytes = 2u64 * (n_full * full_layer_bytes + n_swa * swa_layer_bytes)
+    Lfm3Engine {
+        host: Host {
+            tok: move tok, style: bcpp.ChatStyle.ChatMl, model: model_name(path), no_think: no_think,
+            ctx: most, widest: widest, backend: Backend.Lfm3,
+        },
+        gens: [], steps: 1, boot: std.perf.now_ns(), gr: move gr, initial: initial,
+        cache_toks: [], cache_state: [], cache_hits: 0, cache_tokens: 0, kv_bytes: kv_bytes,
+    }
+}
+
+pub fn Lfm3Engine.find(en: Lfm3Engine, id: u64) -> Option<u64> {
+    for i in 0u64..en.gens.len() { if en.gens[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn Lfm3Engine.count(en: Lfm3Engine, p: Phase) -> u64 {
+    let n: u64 = 0
+    for g in en.gens { if g.phase == p { n += 1 } }
+    n
+}
+
+/// True while another request owns the single Lfm3Graph.
+priv fn Lfm3Engine.other_running(en: Lfm3Engine, id: u64) -> bool {
+    for g in en.gens { if g.id != id && g.phase == Phase.Running { return true } }
+    false
+}
+
+/// Queues a request under the unique `id`.
+pub fn Lfm3Engine.add(mut en: Lfm3Engine, id: u64, api: Api, move a: Ask, created: i64) fails { Refused } {
+    if en.gens.len() >= LF_MAX_LIVE { fail Refused { status: 503, message: "the server already has $LF_MAX_LIVE requests" } }
+    let sampler: Option<bcpp.Sampler> = .None
+    if !a.sp.is_plain_greedy() {
+        let s = bcpp.Sampler.new(a.sp)
+        for t in a.prompt { s.accept(t) }
+        sampler = .Some(move s)
+    }
+    let reply = Reply.new(api, a.stream, a.usage, "${en.boot}_$id", en.host.model.clone(), created, a.prompt.len())
+    reply.begin()
+    en.gens.push(Lfm3Gen {
+        id: id, phase: Phase.Waiting,
+        limit: if a.max_tokens == 0 { std.u32.MAX } else { a.max_tokens },
+        prompt: a.prompt.clone(), stops: a.stops.clone(), enable_thinking: a.enable_thinking,
+        sampler: move sampler, dec: bcpp.Utf8Decoder.new(), reply: move reply, raw: "", sent: 0,
+        started: false, prefill_at: 0, last_fed: false, pos: 0, count: 0, feed_tok: 0, need_step: false,
+        filter: Filter.new(a.stops.clone(), ToolStyle.Off, []),
+        stream: Lfm3Stream.new(a.enable_thinking),
+    })
+}
+
+/// Forgets a request, whatever it was doing.
+pub fn Lfm3Engine.drop(mut en: Lfm3Engine, id: u64) {
+    if en.find(id) is .Some(i) { let _ = try en.gens.remove(i) }
+}
+
+pub fn lfm3_stop_hit(s: str, stops: [str]) -> Option<(str, u64)> {
+    let best_at: u64 = std.u64.MAX
+    let best: str = ""
+    for st in stops {
+        if st.is_empty() { continue }
+        if lfs_find(s, st) is .Some(at) {
+            if at < best_at { best_at = at; best = st.clone() }
+        }
+    }
+    if best_at == std.u64.MAX { .None } else { .Some((best, best_at)) }
+}
+
+priv fn lf_draw(mut g: Lfm3Gen, mut row: Vec<f32>) -> u32 fails { bcpp.GpuError } {
+    let t: u32 = 0
+    if std.mem.take(mut g.sampler) is .Some(s) {
+        t = s.sample(mut row)?
+        s.accept(t)
+        g.sampler = .Some(move s)
+    }
+    t
+}
+
+priv fn lf_emit(mut r: Reply, evs: Vec<Ev>) {
+    for ev in evs { r.event(ev) }
+}
+
+priv fn lf_common_prefix(a: [u32], b: [u32]) -> u64 {
+    let n = std.num.min(a.len(), b.len())
+    let i: u64 = 0
+    while i < n && a[i] == b[i] { i += 1 }
+    i
+}
+
+/// One pull does at most one GPU step: import/prefill chunk, the last prompt token, or one
+/// generated token. When there is no output yet it returns Wait and the server wakes another turn.
+pub fn Lfm3Engine.pull(mut en: Lfm3Engine, id: u64, mut out: std.bytes.Bytes) -> http.PullStep needs { bcpp.GpuSys } {
+    let .Some(i) = en.find(id) else { return http.PullStep.Abort }
+    if en.gens[i].phase == Phase.Waiting {
+        if en.other_running(id) {
+            return http.PullStep.Wait
+        }
+        en.gens[i].phase = Phase.Running
+    }
+    if en.gens[i].phase == Phase.Running && en.gens[i].reply.out.len() == 0 && en.gens[i].sent == 0 {
+        try { en.advance(i)? } catch {
+            bcpp.GpuError { message } => en.fail(i, message)
+        }
+    }
+    let from = en.gens[i].sent
+    let all = en.gens[i].reply.out.len()
+    let to = std.num.min(all, from + LF_WRITE_MAX)
+    out.push_bytes(en.gens[i].reply.out.view_range(from, to))
+    en.gens[i].sent = to
+    if to < all { return http.PullStep.More }
+    if en.gens[i].phase == Phase.Done {
+        en.drop(id)
+        return http.PullStep.Done
+    }
+    en.gens[i].reply.out.clear()
+    en.gens[i].sent = 0
+    http.PullStep.Wait
+}
+
+priv fn Lfm3Engine.fail(mut en: Lfm3Engine, i: u64, message: str) {
+    en.gens[i].reply.end(Finish.Error(message.clone()))
+    en.gens[i].phase = Phase.Done
+}
+
+priv fn Lfm3Engine.advance(mut en: Lfm3Engine, i: u64) needs { bcpp.GpuSys } fails { bcpp.GpuError } {
+    en.steps += 1
+    if !en.gens[i].started {
+        let prompt = en.gens[i].prompt.clone()
+        let np = prompt.len()
+        if np == 0 { fail bcpp.GpuError { message: "the prompt has no tokens" } }
+        if np > en.host.ctx.to_u64() { fail bcpp.GpuError { message: "the prompt has $np tokens, more than the context size of ${en.host.ctx}" } }
+        let shared = lf_common_prefix(en.cache_toks.clone(), prompt.clone())
+        if !en.cache_state.is_empty() && en.cache_toks.len() > 0 && shared >= en.cache_toks.len() {
+            let snap = en.cache_state.clone()
+            en.gr.import_state(snap)?
+            en.gens[i].prefill_at = en.cache_toks.len()
+            en.cache_hits += 1
+            en.cache_tokens += en.cache_toks.len()
+        } else {
+            let init = en.initial.clone()
+            en.gr.import_state(init)?
+            en.gens[i].prefill_at = 0
+        }
+        en.gens[i].started = true
+        en.gens[i].last_fed = false
+        en.gens[i].pos = np.to_u32()
+        en.gens[i].count = 0
+        en.gens[i].need_step = false
+    }
+    let prompt = en.gens[i].prompt.clone()
+    let np = prompt.len()
+    let last = np - 1
+    if en.gens[i].prefill_at < last {
+        let end = std.num.min(last, en.gens[i].prefill_at + LF_PREFILL_CHUNK)
+        en.gr.prefill(prompt[en.gens[i].prefill_at..end])?
+        en.gens[i].prefill_at = end
+        if end == last && last >= 256 && last <= 32768 {
+            en.cache_state = en.gr.export_state()?
+            en.cache_toks = prompt.view_of()[0..last].to_vec()
+        }
+        return
+    }
+    if !en.gens[i].last_fed {
+        en.gr.step(prompt[last], last.to_u32())?
+        en.gens[i].last_fed = true
+        return
+    }
+    if en.gens[i].need_step {
+        en.gr.step(en.gens[i].feed_tok, en.gens[i].pos)?
+        en.gens[i].pos += 1
+        en.gens[i].need_step = false
+    }
+    let room = en.host.ctx.to_u64() - np + 1
+    let limit = std.num.min(en.gens[i].limit.to_u64(), room)
+    if en.gens[i].count >= limit {
+        en.finish(i, Finish.Length)
+        return
+    }
+    let t: u32 = 0
+    if en.gens[i].sampler is .Some(_) {
+        let row = en.gr.logits()?
+        t = lf_draw(mut en.gens[i], mut row)?
+    } else {
+        t = en.gr.last_token()?
+    }
+    if en.host.tok.is_eog(t) {
+        en.finish(i, Finish.Stop)
+        return
+    }
+    en.accept_token(i, t)
+    let stop_now = if en.gens[i].reply.stream {
+        en.gens[i].filter.hit is .Some(_)
+    } else {
+        lfm3_stop_hit(en.gens[i].raw.clone(), en.gens[i].stops.clone()) is .Some(_)
+    }
+    if stop_now {
+        en.finish(i, Finish.Stop)
+        return
+    }
+    if en.gens[i].count >= limit {
+        en.finish(i, Finish.Length)
+        return
+    }
+    if en.gens[i].pos >= en.host.ctx.to_u64() {
+        en.finish(i, Finish.Length)
+        return
+    }
+    en.gens[i].feed_tok = t
+    en.gens[i].need_step = true
+}
+
+/// Decodes one generated token into the reply: streaming feeds the stop filter and incremental
+/// visible-content parser, while non-streaming accumulates raw text for the exact final parser.
+priv fn Lfm3Engine.accept_token(mut en: Lfm3Engine, i: u64, t: u32) {
+    let piece = en.gens[i].dec.push(en.host.tok.token_bytes(t))
+    en.gens[i].reply.made += 1
+    en.gens[i].count += 1
+    if en.gens[i].reply.stream {
+        let evs = en.gens[i].filter.push(piece)
+        for ev in evs {
+            match ev {
+                .Text(s) => {
+                    let sevs = en.gens[i].stream.push(s)
+                    lf_emit(mut en.gens[i].reply, sevs)
+                }
+                .Call { .. } => {}
+                .Think(_) => {}
+            }
+        }
+    } else {
+        en.gens[i].raw.push(piece)
+    }
+}
+
+priv fn Lfm3Engine.finish(mut en: Lfm3Engine, i: u64, why: Finish) {
+    if en.gens[i].reply.stream {
+        let tail = en.gens[i].dec.finish()
+        if !tail.is_empty() {
+            let evs = en.gens[i].filter.push(tail)
+            for ev in evs {
+                match ev {
+                    .Text(s) => {
+                        let sevs = en.gens[i].stream.push(s)
+                        lf_emit(mut en.gens[i].reply, sevs)
+                    }
+                    .Call { .. } => {}
+                .Think(_) => {}
+                }
+            }
+        }
+        let rest = en.gens[i].filter.finish()
+        for ev in rest {
+            match ev {
+                .Text(s) => {
+                    let sevs = en.gens[i].stream.push(s)
+                    lf_emit(mut en.gens[i].reply, sevs)
+                }
+                .Call { .. } => {}
+                .Think(_) => {}
+            }
+        }
+        let fin = en.gens[i].stream.finish()
+        lf_emit(mut en.gens[i].reply, fin)
+        let final_why: Finish = if en.gens[i].filter.hit is .Some(s) { Finish.StopString(s.clone()) } else { why.clone() }
+        en.gens[i].reply.end(final_why)
+    } else {
+        let tail = en.gens[i].dec.finish()
+        en.gens[i].raw.push(tail)
+        let raw = en.gens[i].raw.clone()
+        let final_text: str = raw.clone()
+        let finish_why: Finish = why.clone()
+        if lfm3_stop_hit(raw, en.gens[i].stops.clone()) is .Some(hit) {
+            final_text = raw[0..hit.1].clone()
+            finish_why = Finish.StopString(hit.0)
+        }
+        let rep = bcpp.lfm3_parse_reply_from(final_text, en.gens[i].enable_thinking)
+        if en.gens[i].enable_thinking && !rep.thinking.is_empty() { en.gens[i].reply.event(Ev.Think(rep.thinking.clone())) }
+        if !rep.content.is_empty() { en.gens[i].reply.event(Ev.Text(rep.content.clone())) }
+        for k in 0u64..rep.tool_names.len() {
+            en.gens[i].reply.event(Ev.Call { name: rep.tool_names[k].clone(), args: rep.tool_args_json[k].clone() })
+        }
+        en.gens[i].reply.end(finish_why)
+    }
+    en.gens[i].phase = Phase.Done
+}
+
+priv fn lfm3_json(status: u16, body: str) -> http.Response {
+    http.Response.text(status, body.clone()).with_content_type("application/json")
+}
+
+priv fn lfm3_api_of(route: u32) -> Api {
+    if route == LF_MESSAGES || route == LF_COUNT { Api.Anthropic } else { Api.OpenAi }
+}
+
+priv fn lfm3_refusal(route: u32, r: Refused) -> http.Response {
+    lfm3_json(r.status, error_json(lfm3_api_of(route), r.status, r.message))
+}
+
+priv fn lfm3_cors(move r: http.Response, origin: Option<str>) -> http.Response {
+    let .Some(o) = origin else { return move r }
+    (move r).with_header("Access-Control-Allow-Origin", o).with_header("Vary", "Origin")
+}
+
+priv fn lfm3_stream_head(stream: bool, origin: Option<str>) -> http.ResponseHead {
+    let head = http.ResponseHead.sse()
+    if !stream { head.headers.set("Content-Type", "application/json") ?? () }
+    if origin is .Some(o) {
+        head.headers.set("Access-Control-Allow-Origin", o) ?? ()
+        head.headers.set("Vary", "Origin") ?? ()
+    }
+    head
+}
+
+priv fn lfm3_answer(mut en: Lfm3Engine, meta: http.RequestMeta, req: http.Request, created: i64) -> http.Outcome {
+    let origin = req.header("origin")
+    let route = meta.route_id
+    let reply = match route {
+        LF_HEALTH => lfm3_json(200, "{\"status\":\"ok\",\"architecture\":\"lfm3\",\"model\":${quote(en.host.model)},\"ctx\":${en.host.ctx},\"kv_bytes\":${en.kv_bytes},\"active\":${en.count(Phase.Running)},\"queued\":${en.count(Phase.Waiting)},\"steps\":${en.steps},\"prefix_cache_hits\":${en.cache_hits},\"prefix_cache_tokens\":${en.cache_tokens}}")
+        LF_MODELS => lfm3_json(200, "{\"object\":\"list\",\"data\":[{\"id\":${quote(en.host.model)},\"object\":\"model\",\"created\":$created,\"owned_by\":\"local\"}]}")
+        r if r >= LF_PREFLIGHT && r < LF_PREFLIGHT + LF_PREFLIGHTS => http.Response.no_content().with_header("Access-Control-Allow-Methods", "GET, POST").with_header("Access-Control-Allow-Headers", req.header("access-control-request-headers") ?? "content-type")
+        LF_CHAT | LF_MESSAGES | LF_COUNT => try {
+            let v = parse_body(req.body_bytes())?
+            let clock = std.perf.now_ns()
+            let a = if route == LF_CHAT { openai_ask(en.host, v, clock)? } else { anthropic_ask(en.host, v, clock, route == LF_COUNT)? }
+            if route == LF_COUNT {
+                lfm3_json(200, "{\"input_tokens\":${a.prompt.len()}}")
+            } else {
+                let stream = a.stream
+                en.add(meta.request_id, lfm3_api_of(route), move a, created)?
+                return http.Outcome.Pull { head: lfm3_stream_head(stream, origin), flight: http.FlightId.new(meta.request_id) }
+            }
+        } catch {
+            r => lfm3_refusal(route, r)
+        }
+        _ => {
+            let status = if meta.match_status == 405 { 405u16 } else { 404u16 }
+            let api = if (std.text.from_utf8_slice(req.path()) ?? "") == "/v1/messages" { Api.Anthropic } else { Api.OpenAi }
+            lfm3_json(status, error_json(api, status, if status == 405 { "wrong method for this route" } else { "no such route" }))
+        }
+    }
+    http.Outcome.Reply(lfm3_cors(move reply, origin))
+}
+
+priv fn lfm3_refused(access: Access, route: u32, req: http.Request) -> Option<http.Response> {
+    if refuse(access, req.header("host"), req.header("origin"), req.method() is .Post, req.header("content-type")) is .Some(r) {
+        return .Some(lfm3_refusal(route, r))
+    }
+    .None
+}
+
+pub layer ServerLfm3(state: std.sync.Shared<std.sync.Mutex<Lfm3Engine>>, access: Access, wake: http.ServerHandle): http.Exchange needs { bcpp.GpuSys, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", LF_HEALTH)?
+        b.add(.Get, "/v1/models", LF_MODELS)?
+        b.add(.Post, "/v1/chat/completions", LF_CHAT)?
+        b.add(.Post, "/v1/messages", LF_MESSAGES)?
+        b.add(.Post, "/v1/messages/count_tokens", LF_COUNT)?
+        let id = LF_PREFLIGHT
+        for p in ["/v1/models", "/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens"] {
+            b.add(.Options, p, id)?
+            id += 1
+        }
+    }
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if lfm3_refused(access, meta.route_id, req) is .Some(r) { return http.ExchangeHeadVerdict.Reply(r) }
+        http.ExchangeHeadVerdict.Proceed
+    }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if lfm3_refused(access, meta.route_id, req) is .Some(r) { return http.Outcome.Reply(r) }
+        let created = std.sys.Clock.wall().ns / 1_000_000_000
+        std.sync.Shared.with_mutex(state, { mut en => lfm3_answer(mut en, meta, req, created) })
+    }
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let step = std.sync.Shared.with_mutex(state, { mut en => en.pull(flight.raw(), mut out) })
+        if step == http.PullStep.Wait { wake.wake() }
+        step
+    }
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        std.sync.Shared.with_mutex(state, { mut en => en.drop(meta.request_id) })
+    }
+}
+
+pub fn serve_lfm3(model: str, ctx: u32, no_think: bool, port: u16, origins: Vec<str>) needs { bcpp.GpuSys, std.sys.Host } fails { bcpp.GpuError, std.sys.IoError, http.RouteConflict } {
+    let en = Lfm3Engine.open(model, ctx, no_think)?
+    let about = "${en.host.model}, context ${en.host.ctx}, LFM3 backend"
+    let state = std.sync.Shared.new_mutex<Lfm3Engine>(move en)
+    defer std.sync.Shared.release_mutex<Lfm3Engine>(move state)
+    let stop = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    defer { stop.close() ?? () }
+    let (srv, h) = http.BoundServer.bind(http.ServerConfig { port: port, config: http.Config { max_body: MAX_BODY }, drain_ms: 2000 })?
+    defer h.release()
+    let access = Access { port: h.port(), origins: origins.clone() }
+    std.sys.Stdio.eprintln("llama-blood-server: $about\nlistening on http://127.0.0.1:${access.port}")
+    provide { ServerLfm3(state, access, h), http.WorkerLane.None, http.PipeLane.None, http.SseHub.None, http.Ticker.None } {
+        http.BoundServer.run_on_signals(move srv, stop)?
+    }
+}

@@ -1,0 +1,473 @@
+/// LFM3-1.7B / LFM3-Cyber chat template and reply parser.
+/// The rendered prompt follows tokenizer.chat_template from the Cyber GGUF header exactly:
+/// BOS, optional system/tools block, ChatML-style turns, XML tool calls, and a generation
+/// prompt that prefills ` thinking` (or `<think></think>` when thinking is disabled).
+namespace bcpp
+
+/// One assistant reply split into its thinking, visible content, and XML tool calls.
+/// `tool_args_json[i]` is a JSON object mapping parameter names to string values, parallel to
+/// `tool_names[i]`.
+@derive(Eq)
+pub struct Lfm3Reply {
+    pub thinking: str
+    pub content: str
+    pub tool_names: Vec<str>
+    pub tool_args_json: Vec<str>
+}
+
+priv const LFM3C_THINK_OPEN_LEN: u64 = 7
+priv const LFM3C_THINK_CLOSE_LEN: u64 = 8
+priv const LFM3C_TOOL_OPEN_LEN: u64 = 11
+priv const LFM3C_TOOL_CLOSE_LEN: u64 = 12
+priv const LFM3C_FN_OPEN_LEN: u64 = 10
+priv const LFM3C_PARAM_OPEN_LEN: u64 = 11
+priv const LFM3C_PARAM_CLOSE_LEN: u64 = 12
+priv const LFM3C_IM_END_LEN: u64 = 10
+
+priv fn lfm3c_role_name(r: ChatRole) -> str {
+    match r {
+        .System => "system",
+        .User => "user",
+        .Assistant => "assistant",
+        .Tool => "tool",
+    }
+}
+
+priv fn lfm3c_find_opt(s: str, sub: str) -> Option<u64> {
+    if (try s.find(sub)) is .Ok(i) { .Some(i) } else { .None }
+}
+
+/// Renders a `std.json.Value` the way the template's `tojson` filter does: compact one-line
+/// JSON with `", "` between members and `": "` after keys.
+priv fn lfm3c_put_json(v: std.json.Value, mut out: str) {
+    match v {
+        .List { items } => {
+            out.push("[")
+            for i in 0u64..items.len() {
+                if i > 0 { out.push(", ") }
+                lfm3c_put_json(items[i], mut out)
+            }
+            out.push("]")
+        }
+        .Object { keys, values } => {
+            out.push("{")
+            for i in 0u64..keys.len() {
+                if i > 0 { out.push(", ") }
+                out.push(std.json.encode<str>(keys[i]))
+                out.push(": ")
+                lfm3c_put_json(values[i], mut out)
+            }
+            out.push("}")
+        }
+        _ => out.push(v.encode()),
+    }
+}
+
+/// Renders a tool parameter value the way the template's `render_value` macro does: strings and
+/// scalars raw, booleans/null lowercase, lists and objects as JSON.
+priv fn lfm3c_put_value(v: std.json.Value, mut out: str) {
+    match v {
+        .Null => out.push("null"),
+        .Bool { value } => out.push(if value { "true" } else { "false" }),
+        .Str { value } => out.push(value),
+        .List { .. } | .Object { .. } => lfm3c_put_json(v, mut out),
+        .Number { .. } => out.push(v.encode()),
+    }
+}
+
+/// A tool definition formatted as one line of the `<tools>...</tools>` block, or `.None` when
+/// `defer_loading` hides it. Accepts either OpenAI-style `{"type": ..., "function": {...}}` or
+/// the bare function object.
+priv fn lfm3c_tool_fn_line(fnval: std.json.Value) -> Option<str> fails { GpuError } {
+    match fnval {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == "defer_loading" {
+                    if values[i].as_bool() is .Some(true) { return .None }
+                }
+            }
+            let out: str = "{"
+            let first = true
+            for i in 0u64..keys.len() {
+                if keys[i] == "defer_loading" { continue }
+                if !first { out.push(", ") }
+                first = false
+                out.push(std.json.encode<str>(keys[i]))
+                out.push(": ")
+                lfm3c_put_json(values[i], mut out)
+            }
+            out.push("}")
+            .Some(out)
+        }
+        _ => fail GpuError { message: "each tool must be a JSON object" },
+    }
+}
+
+priv fn lfm3c_tool_line(text: str) -> Option<str> fails { GpuError } {
+    let v = try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => fail GpuError { message: "each tool must be valid JSON" },
+    }
+    if v.get_view("defer_loading") is .Some(d) {
+        if d.as_bool() is .Some(true) { return .None }
+    }
+    if v.get_view("function") is .Some(f) {
+        let fv = f.to_owned()
+        return lfm3c_tool_fn_line(fv)?
+    }
+    lfm3c_tool_fn_line(v)?
+}
+
+/// Plain text and token IDs waiting to be encoded. Template markers are emitted with `mark`,
+/// so text typed by a user can never turn into a control token.
+priv struct Lfm3cBuf {
+    ids: Vec<u32>
+    plain: str
+}
+
+priv fn Lfm3cBuf.flush(mut b: Lfm3cBuf, tok: Tokenizer) {
+    if b.plain.is_empty() { return }
+    for id in tok.encode_text(b.plain) { b.ids.push(id) }
+    b.plain = ""
+}
+
+priv fn Lfm3cBuf.mark(mut b: Lfm3cBuf, tok: Tokenizer, name: str) fails { GpuError } {
+    let .Some(id) = tok.special_id(name) else { fail GpuError { message: "this vocabulary has no special token $name" } }
+    b.flush(tok)
+    b.ids.push(id)
+}
+
+priv fn Lfm3cBuf.text(mut b: Lfm3cBuf, s: str) { b.plain.push(s) }
+
+/// Emits assistant content, turning literal ` thinking` and `</think>` markers into their
+/// special tokens as llama.cpp tokenization does.
+priv fn Lfm3cBuf.think_text(mut b: Lfm3cBuf, tok: Tokenizer, s: str) fails { GpuError } {
+    if !s.contains("<think>") && !s.contains("</think>") {
+        b.text(s)
+        return
+    }
+    let rest = s.clone()
+    while !rest.is_empty() {
+        let open_at = lfm3c_find_opt(rest, "<think>")
+        let close_at = lfm3c_find_opt(rest, "</think>")
+        let at: u64 = rest.len()
+        let kind: u64 = 0
+        if open_at is .Some(i) {
+            if i < at { at = i; kind = 0 }
+        }
+        if close_at is .Some(i) {
+            if i < at { at = i; kind = 1 }
+        }
+        if at == rest.len() { b.text(rest); break }
+        if at > 0 { b.text(rest[0..at]) }
+        if kind == 0 {
+            b.mark(tok, "<think>")?
+            rest = rest[at + LFM3C_THINK_OPEN_LEN..rest.len()].clone()
+        } else {
+            b.mark(tok, "</think>")?
+            rest = rest[at + LFM3C_THINK_CLOSE_LEN..rest.len()].clone()
+        }
+    }
+}
+
+/// Emits assistant content according to the template's `assistant` branch, without a separate
+/// reasoning field: `text` may carry an inline ` thinking...</think>` block.
+priv fn Lfm3cBuf.assistant_content(mut b: Lfm3cBuf, tok: Tokenizer, m: ChatMsg, keep_thinking: bool, enable_thinking: bool) fails { GpuError } {
+    let content: str = if m.text.is_empty() { "" } else { m.text.clone() }
+    if !keep_thinking {
+        if lfm3c_find_opt(content, "</think>") is .Some(_) {
+            let parts = content.split("</think>")
+            content = parts[parts.len() - 1].trim()
+        }
+        let prefixed: str = "<think></think>"
+        prefixed.push(content)
+        content = prefixed
+    } else if !m.text.contains("</think>") {
+        let prefixed: str = "<think></think>"
+        prefixed.push(content)
+        content = prefixed
+    }
+    let prefill: str = if !enable_thinking && content.starts_with("<think></think>") { "<think></think>" } else { "<think>" }
+    if content.starts_with(prefill) {
+        b.think_text(tok, prefill)?
+        content = content[prefill.len()..content.len()].clone()
+    }
+    b.think_text(tok, content)?
+}
+
+/// Emits one `<tool_call>` XML block for a ChatCall. `args` is JSON text of an arguments object.
+priv fn Lfm3cBuf.tool_call(mut b: Lfm3cBuf, tok: Tokenizer, c: ChatCall) fails { GpuError } {
+    let trimmed = c.args.trim()
+    let args_val: Option<std.json.Value> = if trimmed.is_empty() || trimmed == "{}" || trimmed == "null" {
+        .None
+    } else {
+        let v = try { std.json.Value.parse(trimmed)? } catch {
+            std.json.Bad { .. } => fail GpuError { message: "tool call arguments for ${c.name} must be JSON" },
+        }
+        if !v.is_object() {
+            fail GpuError { message: "tool call arguments for ${c.name} must be a JSON object" }
+        }
+        .Some(v)
+    }
+    b.mark(tok, "<tool_call>")?
+    b.text("\n")
+    b.mark(tok, "<function=")?
+    b.text(c.name)
+    b.text(">\n")
+    if args_val is .Some(v) {
+        match v {
+            .Object { keys, values } => {
+                for i in 0u64..keys.len() {
+                    b.mark(tok, "<parameter=")?
+                    b.text(keys[i])
+                    b.text(">\n")
+                    let rendered: str = ""
+                    lfm3c_put_value(values[i], mut rendered)
+                    b.text(rendered)
+                    b.text("\n")
+                    b.mark(tok, "</parameter>")?
+                    b.text("\n")
+                }
+            }
+            _ => {}
+        }
+    }
+    b.mark(tok, "</function>")?
+    b.text("\n")
+    b.mark(tok, "</tool_call>")?
+}
+
+/// Renders a tool message's content: wrapped in `<tool_response>` unless the content already
+/// contains a `<tool_response>` tag, as the template's `render_tool_response` macro does.
+priv fn Lfm3cBuf.tool_response(mut b: Lfm3cBuf, tok: Tokenizer, text: str) fails { GpuError } {
+    if text.contains("<tool_response>") {
+        // Pre-wrapped content: mark only the tool_response delimiters, leaving other text safe.
+        let rest = text.clone()
+        while !rest.is_empty() {
+            let open_at = lfm3c_find_opt(rest, "<tool_response>")
+            let close_at = lfm3c_find_opt(rest, "</tool_response>")
+            let at: u64 = rest.len()
+            let kind: u64 = 0
+            if open_at is .Some(i) {
+                if i < at { at = i; kind = 0 }
+            }
+            if close_at is .Some(i) {
+                if i < at { at = i; kind = 1 }
+            }
+            if at == rest.len() { b.text(rest); break }
+            if at > 0 { b.text(rest[0..at]) }
+            if kind == 0 {
+                b.mark(tok, "<tool_response>")?
+                rest = rest[at + 15..rest.len()].clone()
+            } else {
+                b.mark(tok, "</tool_response>")?
+                rest = rest[at + 16..rest.len()].clone()
+            }
+        }
+        return
+    }
+    b.mark(tok, "<tool_response>")?
+    b.text("\n")
+    b.text(text)
+    b.text("\n")
+    b.mark(tok, "</tool_response>")?
+}
+
+/// Prompt tokens for `msgs` with LFM3's template, ending where the assistant starts to write.
+/// `tools` holds each tool definition as JSON text (OpenAI or bare function shape).
+/// `enable_thinking=false` prefills `<think></think>`; `preserve_thinking` keeps thinking in
+/// assistant history messages before the last user turn.
+pub fn lfm3_chat_encode(tok: Tokenizer, msgs: [ChatMsg], tools: [str], enable_thinking: bool, preserve_thinking: bool) -> Vec<u32> fails { GpuError } {
+    let b = Lfm3cBuf { ids: [], plain: "" }
+    b.ids.push(tok.bos)
+
+    let start: u64 = 0
+    let system_text: str = ""
+    if msgs.len() > 0 && msgs[0].role == ChatRole.System {
+        if !msgs[0].text.is_empty() { system_text = msgs[0].text.clone() }
+        start = 1
+    }
+    let tool_lines: Vec<str> = []
+    for t in tools {
+        if lfm3c_tool_line(t)? is .Some(line) { tool_lines.push(line) }
+    }
+    let has_system = !system_text.is_empty() || tool_lines.len() > 0
+    if has_system {
+        b.mark(tok, "<|im_start|>")?
+        b.text("system\n")
+        if !system_text.is_empty() { b.text(system_text) }
+        if tool_lines.len() > 0 {
+            if !system_text.is_empty() { b.text("\n\n") }
+            b.mark(tok, "<tools>")?
+            b.text("\n")
+            for k in 0u64..tool_lines.len() {
+                if k > 0 { b.text("\n") }
+                b.text(tool_lines[k])
+            }
+            b.text("\n")
+            b.mark(tok, "</tools>")?
+        }
+        b.mark(tok, "<|im_end|>")?
+        b.text("\n")
+    }
+
+    let last_user: i64 = -1
+    for i in start..msgs.len() {
+        let idx = (i - start).to_i64()
+        if msgs[i].role == ChatRole.User { last_user = idx }
+    }
+
+    for i in start..msgs.len() {
+        let m = msgs[i]
+        let idx = (i - start).to_i64()
+        match m.role {
+            .Tool => {
+                b.mark(tok, "<|im_start|>")?
+                b.text("tool\n")
+                b.tool_response(tok, m.text)?
+                b.mark(tok, "<|im_end|>")?
+                b.text("\n")
+            }
+            .Assistant => {
+                b.mark(tok, "<|im_start|>")?
+                b.text("assistant\n")
+                let keep = preserve_thinking || idx > last_user
+                b.assistant_content(tok, m, keep, enable_thinking)?
+                for k in 0u64..m.calls.len() {
+                    if k > 0 { b.text("\n\n") }
+                    b.tool_call(tok, m.calls[k])?
+                }
+                b.mark(tok, "<|im_end|>")?
+                b.text("\n")
+            }
+            _ => {
+                b.mark(tok, "<|im_start|>")?
+                b.text(lfm3c_role_name(m.role))
+                b.text("\n")
+                if !m.text.is_empty() { b.text(m.text) }
+                b.mark(tok, "<|im_end|>")?
+                b.text("\n")
+            }
+        }
+    }
+
+    b.mark(tok, "<|im_start|>")?
+    b.text("assistant\n")
+    if enable_thinking {
+        b.mark(tok, "<think>")?
+    } else {
+        b.mark(tok, "<think>")?
+        b.mark(tok, "</think>")?
+    }
+    b.flush(tok)
+    b.ids
+}
+
+/// Parses one `<function=...>...</function>` body into its name and JSON argument object.
+priv fn lfm3c_parse_call_block(block: str) -> Option<(str, str)> {
+    let s = block.trim()
+    if !s.starts_with("<function=") { return .None }
+    let after_fn = s[LFM3C_FN_OPEN_LEN..s.len()].clone()
+    let .Some(gt) = lfm3c_find_opt(after_fn, ">") else { return .None }
+    let name = after_fn[0..gt].trim()
+    if name.is_empty() { return .None }
+    let mut_inner = after_fn[gt + 1..after_fn.len()].clone()
+    let .Some(fn_end) = lfm3c_find_opt(mut_inner, "</function>") else { return .None }
+    let params = mut_inner[0..fn_end].clone()
+
+    let args_json: str = "{"
+    let first = true
+    let rest = params
+    while true {
+        let .Some(open_at) = lfm3c_find_opt(rest, "<parameter=") else { break }
+        let after_param = rest[open_at + LFM3C_PARAM_OPEN_LEN..rest.len()].clone()
+        let .Some(gt2) = lfm3c_find_opt(after_param, ">") else { break }
+        let arg_name = after_param[0..gt2].trim()
+        let value_area = after_param[gt2 + 1..after_param.len()].clone()
+        let area = if value_area.starts_with("\n") { value_area[1..value_area.len()].clone() } else { value_area }
+        let .Some(close_at) = lfm3c_find_opt(area, "</parameter>") else { break }
+        let value = area[0..close_at].clone()
+        let val = if value.ends_with("\n") { value[0..value.len() - 1].clone() } else { value }
+        if !first { args_json.push(", ") }
+        first = false
+        args_json.push(std.json.encode<str>(arg_name))
+        args_json.push(": ")
+        args_json.push(std.json.encode<str>(val))
+        rest = area[close_at + LFM3C_PARAM_CLOSE_LEN..area.len()].clone()
+    }
+    args_json.push("}")
+    .Some((name.clone(), args_json))
+}
+
+/// Parses an LFM3/Cyber assistant reply: splits thinking from visible content, and parses one
+/// or more `<tool_call><function=...>...</function></tool_call>` blocks. When the prompt already
+/// prefilled the opening thinking marker (`open_prefilled`), reasoning before the closing marker
+/// is still classified as thinking rather than leaking into content.
+pub fn lfm3_parse_reply_from(text: str, open_prefilled: bool) -> Lfm3Reply {
+    let work = text.trim()
+    if work.ends_with("<|im_end|>") {
+        work = work[0..work.len() - LFM3C_IM_END_LEN].trim()
+    }
+    let had_open = open_prefilled
+    if work.starts_with("<think>") {
+        work = work[LFM3C_THINK_OPEN_LEN..work.len()].clone()
+        had_open = true
+    }
+    let thinking: str = ""
+    let mut_body: str = ""
+    if lfm3c_find_opt(work, "</think>") is .Some(at) {
+        thinking = work[0..at].trim()
+        mut_body = work[at + LFM3C_THINK_CLOSE_LEN..work.len()].clone()
+    } else if had_open {
+        thinking = work.trim()
+        mut_body = ""
+    } else {
+        mut_body = work.clone()
+    }
+
+    let pieces: Vec<str> = []
+    let names: Vec<str> = []
+    let args_list: Vec<str> = []
+    let rest = mut_body.clone()
+    while !rest.is_empty() {
+        let .Some(open_at) = lfm3c_find_opt(rest, "<tool_call>") else {
+            if !rest.trim().is_empty() { pieces.push(rest.trim()) }
+            break
+        }
+        if open_at > 0 {
+            let before = rest[0..open_at].trim()
+            if !before.is_empty() { pieces.push(before) }
+        }
+        let after_open = rest[open_at + LFM3C_TOOL_OPEN_LEN..rest.len()].clone()
+        let close_opt = lfm3c_find_opt(after_open, "</tool_call>")
+        let block: str = ""
+        if close_opt is .Some(close_at) {
+            block = after_open[0..close_at].clone()
+            rest = after_open[close_at + LFM3C_TOOL_CLOSE_LEN..after_open.len()].clone()
+        } else {
+            block = after_open.clone()
+            rest = ""
+        }
+        if lfm3c_parse_call_block(block) is .Some(call) {
+            names.push(call.0)
+            args_list.push(call.1)
+        } else {
+            // Not a valid call block: keep the text in the visible content.
+            let raw: str = "<tool_call>"
+            raw.push(block)
+            if close_opt is .Some(_) { raw.push("</tool_call>") }
+            pieces.push(raw)
+        }
+    }
+    let content: str = ""
+    for i in 0u64..pieces.len() {
+        if i > 0 { content.push("\n\n") }
+        content.push(pieces[i])
+    }
+    if names.is_empty() { content = mut_body.trim() }
+    Lfm3Reply { thinking: thinking, content: content, tool_names: names, tool_args_json: args_list }
+}
+
+/// Parses a complete assistant reply whose thinking marker, if any, is included in `text`.
+pub fn lfm3_parse_reply(text: str) -> Lfm3Reply {
+    lfm3_parse_reply_from(text, false)
+}

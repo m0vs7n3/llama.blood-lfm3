@@ -1,0 +1,117 @@
+# LFM3 (LiquidAI) in llama.blood
+
+This tree adds native LFM3 support to `blood.cpp`: the 1.7B text models and the 2B
+decision model, on Vulkan (Linux) and the existing CPU/Metal/CUDA bridges.
+
+## Models
+
+| Model | File | Command |
+|---|---|---|
+| LFM3-1.7B (official) | `LFM3-1.7B-Q4_K_M.gguf` (1.10 GB) | `bcpp lfm3 MODEL --prompt TEXT -n N [--ctx N] [--json]` |
+| LFM3-1.7B-Cyber | `cyber-lfm3-1.7b-Q4_K_M.gguf` (1.10 GB) | same as above (`--chat`, `--tools FILE` for tool calls) |
+| LFM3-2B (d1-2B decision) | `d1-2B-Q4_K_M.gguf` (1.10 GB) | `bcpp d1 MODEL --request FILE --ctx N` |
+
+Architecture: 24 layers = 13 short-conv + 5 sliding-window attention (window 256) +
+6 full-attention (GQA 16/4 heads, head_dim 128, partial RoPE), SwiGLU FFN
+(`2048 -> 7680 -> 2048`), sandwich RMSNorm, sigmoid attention gate, tied embeddings.
+`d1-2B` is the LFM3-VL-2B backbone post-trained as a decision model (one packed forward
+pass, next-token distributions at chosen prompt positions; `bcpp d1` returns calibrated
+JSON choices/scores/numbers/text/dates).
+
+## Building
+
+Prerequisites: the Blood 0.0.22 compiler (`blood`), a Vulkan 1.1 loader
+(`libvulkan.so.1`), and `glslangValidator` or `glslc` (optionally `spirv-val`) on `PATH`.
+Add your Blood toolchain libraries to `LD_LIBRARY_PATH` if it needs them.
+
+```sh
+bash tools/build_vulkan.sh          # compiles src/kernels/vulkan/*.comp -> vulkan_spirv.h
+blood build bcpp.main --release -o bcpp
+blood build llama_blood_server.main --release -o llama-blood-server
+```
+
+`vulkan_spirv.h` is generated and never committed. Device requirements: Vulkan 1.1
+compute with subgroup arithmetic (`head_dim` 128; shared memory <= 32 KiB for the prefill
+matmul kernels, automatically not dispatched above that).
+
+## Memory design (near-zero overhead)
+
+Weights are memory-mapped read-only from the GGUF and imported straight into Vulkan via
+`VK_EXT_external_memory_host` (`bc_map_file`): no copy, pages stay file-backed and
+reclaimable by the OS. Set `BCPP_NO_HOST_IMPORT=1` to force the fallback, which streams
+the file with 4 MiB `pread` chunks directly into the Vulkan buffer (single copy, no
+mmap + memcpy double residency). Both paths produce identical outputs.
+
+`d1` allocates its per-pack scratch lazily in `D1Graph.forward` for the actual token
+count of the pack (the CLI's `--ctx` is only a capacity bound), so a small decision
+request holds a few MB of scratch instead of ~840 MB.
+
+Measured on Apple M5 Vulkan (Q4_K_M 1.10 GB models, peak VmHWM / peak `smaps_rollup`
+Anonymous):
+
+| Run | Peak RSS | Peak anonymous |
+|---|---:|---:|
+| `d1-2B` decision request (93 tok, `--ctx 4096`) | **1138 MiB** | **49 MiB** |
+| `LFM3-1.7B` `Hello` n=8, ctx 4096 | **1224 MiB** | **50 MiB** |
+| `LFM3-1.7B-Cyber` `Hello` n=8, ctx 4096 | **1223 MiB** | **49 MiB** |
+| `LFM3-1.7B` longctx 4,081 tokens, ctx 4096 | **1224 MiB** | — |
+
+Before zero-copy import + lazy d1 scratch these were ~1907-2125 MiB (the file was copied
+in full and d1 scratch was ctx-sized). `--json` reports `model_bytes` and `peak_rss_kib`.
+
+## Opt-in Q8_0 KV cache (`--kv-q8`)
+
+`bcpp lfm3 MODEL ... --kv-q8` switches the KV cache (Vulkan, `head_dim == 128` only; default
+is FP16 and unchanged). Each head/slot stores one f32 scale plus 128 int8 = 33 u32 words
+= 132 B per K or V versus 256 B FP16, so the KV cache is **~1.94x smaller** (264 B vs
+512 B per head/token for K+V): at `--ctx 32768` peak RSS drops from 1561 MiB to 1373 MiB.
+The flag selects the q8 store kernel and q8 variants of the generic, 4-row prefill and
+split-K decode attention kernels; state checkpoints (`--cache-dir`) are q8-aware, and a
+checkpoint from the other mode is rejected and recomputed.
+
+Token behaviour vs FP16 (greedy, same oracle prompts as the parity suite):
+
+| Model | FP16 (default) | `--kv-q8` |
+|---|---:|---:|
+| LFM3-1.7B official | 20/20 exact | **20/20 exact** |
+| LFM3-1.7B-Cyber | 20/20 exact | **17/20 exact** (3 prompts flip near-ties) |
+
+Six short greedy prompts and the 3,292-token `shared_3072` prompt (32 tokens) also match
+FP16 exactly with `--kv-q8`. `--json` reports `"kv_q8": true|false`.
+
+## Benchmarks
+
+Official LFM3-1.7B Q4_K_M, Vulkan, one GPU process at a time (e.g. under `flock`), no
+other GPU process resident:
+
+- `bench/bench_lfm3.py MODEL --file PROMPT --n 32 --ctx 4096 --rounds 3 --warmup 1`
+  (3,292-token prompt): prefill ~476-486 tok/s, decode ~94-98.5 tok/s.
+- Short prompt `Hello`, n=64: decode ~99-104 tok/s.
+- 32K+ prompt: 40,977 tokens at `--ctx 49152` ran in 151 s prefill (271 tok/s) at
+  1,750 MiB peak RSS (weights file-backed + 609 MB FP16 KV; ~48 MiB anonymous).
+- `bench/bench_lfm3.py` records JSON summaries (see `bench/results/`).
+
+## Server
+
+`llama-blood-server MODEL --port 18093 [--ctx 4096] [--no-think]` serves LFM3 and Cyber:
+OpenAI `/v1/chat/completions` and Anthropic `/v1/messages`, incremental SSE streaming,
+`reasoning_content` / Anthropic `thinking` blocks, prefix-cache reuse across requests
+(token-identical to a fresh prefill), `/v1/models`, `/health` with
+`architecture, model, ctx, kv_bytes, active, queued, steps, prefix_cache_hits,
+prefix_cache_tokens`.
+
+## Verification
+
+```sh
+blood check
+blood test src -k lfm3 -k d1 --release      # 15/15
+blood test server -k "LFM3" --release       # 7/7
+python3 tests/check_lfm3_parity.py MODEL BIN [--oracle oracle.json]
+python3 tests/check_lfm3_chat_oracle.py CYBER_MODEL BIN
+python3 tests/check_lfm3_template_crosscheck.py MODEL BIN
+python3 tests/check_lfm3_replay.py MODEL BIN
+python3 tests/check_lfm3_longctx.py MODEL BIN --ctx 4096 --n 8 --port 18095
+```
+
+See [`README.md`](../README.md) and [`THIRD_PARTY.md`](../THIRD_PARTY.md) for credits and
+third-party licenses.

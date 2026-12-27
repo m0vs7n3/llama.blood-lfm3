@@ -1,0 +1,90 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+layout(push_constant, std430) uniform PC { uint c[5]; uint p[10]; uint o[8]; } pc;
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set=0, binding=0) readonly buffer B0 { uvec2 w2[]; } b0;
+layout(std430, set=0, binding=1) readonly buffer B1 { vec4 x4[]; } b1;
+layout(std430, set=0, binding=2) writeonly buffer B2 { float y[]; } b2;
+layout(std430, set=0, binding=4) writeonly buffer B4 { float y[]; } b4;
+
+vec4 codes4(uint c) {
+  return vec4(float(c & 255u), float((c >> 8) & 255u), float((c >> 16) & 255u), float((c >> 24) & 255u));
+}
+
+// One dispatch computes two q4_K r1 matmuls that share x and have the same shape
+// (ffn_gate and ffn_up): the first `gx0` workgroups write y0, the next `gx0` write y1.
+// Params: p[0]=n_in p[1]=n_out p[2]=row_bytes p[3]=byte offset of w0 p[4]=offset of w1
+// p[5]=gx0. Weight offsets are relative to the bound model buffer (binding 0, offset 0).
+void main() {
+  uint lane = gl_SubgroupInvocationID;
+  uint warp = gl_SubgroupID;
+  uint warps = gl_NumSubgroups;
+  uint n_in = pc.p[0], n_out = pc.p[1], row_bytes = pc.p[2];
+  uint gx0 = pc.p[5];
+  uint wgx = gl_WorkGroupID.x;
+  uint part = wgx >= gx0 ? 1u : 0u;
+  uint local = part == 1u ? wgx - gx0 : wgx;
+  uint o0 = (local * warps + warp) * 4u;
+  uint b = lane >> 3;
+  uint j = lane & 7u;
+  uint bsh = (j & 3u) * 8u;
+  uint wsh = (j & 1u) * 4u;
+  uint himask = j >= 4u ? 0xFFFFFFFFu : 0u;
+  uint g = j >> 1;
+  uint wbase = (part == 0u ? pc.p[3] : pc.p[4]) >> 3;
+  uint rstep = row_bytes >> 3;
+  uint qoff2 = 2u + 4u * g;
+  uint xbase = pc.o[1] >> 4;
+  uint obase = (part == 0u ? pc.o[2] : pc.o[4]) >> 2;
+  uint nblocks = n_in >> 8;
+
+  float acc[4];
+  for (int i = 0; i < 4; i++) acc[i] = 0.0;
+  for (uint kb0 = 0u; kb0 < nblocks; kb0 += 4u) {
+    uint kb = kb0 + b;
+    if (kb < nblocks) {
+      float dv[4], mv[4];
+      uint bpair[4];
+      for (uint f = 0u; f < 4u; f++) {
+        uint bp = wbase + (o0 + f) * rstep + kb * 18u;
+        bpair[f] = bp;
+        uvec2 m0 = b0.w2[bp];
+        uvec2 m1 = b0.w2[bp + 1u];
+        vec2 dm = unpackHalf2x16(m0.x);
+        uint s0b = (m0.y >> bsh) & 0xFFu;
+        uint s1b = (m1.x >> bsh) & 0xFFu;
+        uint s2b = (m1.y >> bsh) & 0xFFu;
+        uint ls_lo = s0b & 63u;
+        uint lm_lo = s1b & 63u;
+        uint ls_hi = ((s0b >> 6u) << 4u) | (s2b & 15u);
+        uint lm_hi = ((s1b >> 6u) << 4u) | (s2b >> 4u);
+        uint ls = (ls_lo & ~himask) | (ls_hi & himask);
+        uint lm = (lm_lo & ~himask) | (lm_hi & himask);
+        dv[f] = dm.x * float(ls);
+        mv[f] = dm.y * float(lm);
+      }
+      uint x0i = xbase + kb * 64u + 8u * j;
+      for (uint p2 = 0u; p2 < 4u; p2++) {
+        vec4 x0 = b1.x4[x0i + 2u * p2];
+        vec4 x1 = b1.x4[x0i + 2u * p2 + 1u];
+        float sx = dot(x0, vec4(1.0)) + dot(x1, vec4(1.0));
+        for (uint f = 0u; f < 4u; f++) {
+          uvec2 qv = b0.w2[bpair[f] + qoff2 + p2];
+          uint c0 = (qv.x >> wsh) & 0x0F0F0F0Fu;
+          uint c1 = (qv.y >> wsh) & 0x0F0F0F0Fu;
+          float dc = dot(codes4(c0), x0) + dot(codes4(c1), x1);
+          acc[f] += dv[f] * dc - mv[f] * sx;
+        }
+      }
+    }
+  }
+  uint op = obase + o0;
+  for (uint f = 0u; f < 4u; f++) {
+    float s = subgroupAdd(acc[f]);
+    if (lane == 0u) {
+      if (part == 0u) b2.y[op + f] = s;
+      else b4.y[op + f] = s;
+    }
+  }
+}

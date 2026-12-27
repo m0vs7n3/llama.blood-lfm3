@@ -1,0 +1,576 @@
+/// d1-2B read helpers: written units, numbers, dates, and JSON string spans.
+/// Follows the d1-2B decision specification section 4.5 (parsing.py / json_spans.py).
+namespace bcpp
+
+pub struct D1JsonPath {
+    pub start: u64
+    pub end: u64
+    pub path: str
+}
+
+priv fn p_lower(c: u8) -> u8 { if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c } }
+
+priv fn p_lower_str(s: str) -> str {
+  let out: Vec<u8> = []
+  for i in 0u64..s.len() { out.push(p_lower(s.byte(i))) }
+  std.text.from_utf8_slice(out.view_of()) catch { std.Malformed { .. } => "" }
+}
+
+priv fn p_upper_str(s: str) -> str {
+  let out: Vec<u8> = []
+  for i in 0u64..s.len() {
+    let c = s.byte(i)
+    out.push(if c >= 97u8 && c <= 122u8 { c - 32u8 } else { c })
+  }
+  std.text.from_utf8_slice(out.view_of()) catch { std.Malformed { .. } => "" }
+}
+
+priv fn p_all_digits(s: str) -> bool {
+  if s.is_empty() { return false }
+  for i in 0u64..s.len() { if !p_is_digit(s.byte(i)) { return false } }
+  true
+}
+
+priv fn p_is_space(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 11u8 || c == 12u8
+}
+
+priv fn p_is_digit(c: u8) -> bool { c >= 48u8 && c <= 57u8 }
+
+priv fn p_is_alpha(c: u8) -> bool { (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) }
+
+// Currency markers, longest first (case-insensitive for ASCII letters).
+priv fn p_currency(cand: str) -> Option<str> {
+  if cand == "Rs." { return .Some("Rs.") }
+  if cand == "rs." { return .Some("Rs.") }
+  if cand == "R$" { return .Some("R$") }
+  if cand == "r$" { return .Some("R$") }
+  let up = p_lower_str(cand)
+  if up == "usd" { return .Some("USD") }
+  if up == "gbp" { return .Some("GBP") }
+  if up == "cad" { return .Some("CAD") }
+  if up == "aud" { return .Some("AUD") }
+  if up == "nzd" { return .Some("NZD") }
+  if up == "inr" { return .Some("INR") }
+  if up == "mxn" { return .Some("MXN") }
+  if up == "cny" { return .Some("CNY") }
+  if up == "rmb" { return .Some("RMB") }
+  if up == "hkd" { return .Some("HKD") }
+  if up == "sgd" { return .Some("SGD") }
+  if up == "brl" { return .Some("BRL") }
+  if up == "rub" { return .Some("RUB") }
+  if up == "pln" { return .Some("PLN") }
+  if up == "sek" { return .Some("SEK") }
+  if up == "nok" { return .Some("NOK") }
+  if up == "dkk" { return .Some("DKK") }
+  if up == "try" { return .Some("TRY") }
+  if up == "idr" { return .Some("IDR") }
+  if up == "jpy" { return .Some("JPY") }
+  if up == "krw" { return .Some("KRW") }
+  if up == "vnd" { return .Some("VND") }
+  if up == "clp" { return .Some("CLP") }
+  if up == "eur" { return .Some("EUR") }
+  if up == "chf" { return .Some("CHF") }
+  if up == "rs" { return .Some("Rs") }
+  if up == "kr" { return .Some("kr") }
+  if up == "zł" { return .Some("zł") }
+  if up == "元" { return .Some("元") }
+  if up == "円" { return .Some("円") }
+  if up == "¥" { return .Some("¥") }
+  if up == "￥" { return .Some("￥") }
+  if up == "₩" { return .Some("₩") }
+  if up == "₫" { return .Some("₫") }
+  if up == "₽" { return .Some("₽") }
+  if up == "₺" { return .Some("₺") }
+  if up == "$" { return .Some("$") }
+  if up == "£" { return .Some("£") }
+  if up == "€" { return .Some("€") }
+  if up == "₹" { return .Some("₹") }
+  .None
+}
+
+// Match a currency marker at byte offset `at` of `b`, returning its length (0 if none).
+priv fn p_currency_at(b: [u8], at: u64) -> u64 {
+  let best: u64 = 0
+  let best_name: str = ""
+  for len in [1u64, 2u64, 3u64, 4u64] {
+    if at + len > b.len() { break }
+    let cand = std.text.from_utf8_slice(b[at..at + len]) catch { std.Malformed { .. } => "" }
+    if cand.is_empty() { continue }
+    if p_currency(cand) is .Some(nm) {
+      // ASCII letters need word boundaries.
+      let ok = true
+      if p_is_alpha(cand.byte(0)) && at > 0 && p_is_alpha(b[at - 1]) { ok = false }
+      if p_is_alpha(cand.byte(cand.len() - 1)) && at + len < b.len() && p_is_alpha(b[at + len]) { ok = false }
+      if ok && len > best { best = len; best_name = nm }
+    }
+  }
+  let _ = best_name
+  best
+}
+
+priv fn p_currency_len_end(b: [u8], end: u64) -> u64 {
+  let best: u64 = 0
+  for len in [1u64, 2u64, 3u64, 4u64] {
+    if len > end { break }
+    let at = end - len
+    if p_currency_at(b, at) == len { best = len }
+  }
+  best
+}
+
+pub fn d1_written_unit(text: str) -> Option<str> {
+  let t = text.trim()
+  if t.ends_with("%") { return .Some("%") }
+  let b = std.bytes.of_str(text)
+  let found: Vec<str> = []
+  let i: u64 = 0
+  while i < b.len() {
+    let len = p_currency_at(b.view_of(), i)
+    if len > 0 {
+      let cand = std.text.from_utf8_slice(b.view_of()[i..i + len]) catch { std.Malformed { .. } => "" }
+      if p_currency(cand) is .Some(nm) { found.push(nm) }
+      i += len
+    } else {
+      i += 1
+    }
+  }
+  if found.len() == 1 { return .Some(found[0].clone()) }
+  .None
+}
+
+// The decimal mark a currency set uses ('.' or ','), or empty when unknown.
+priv fn p_currency_mark(text: str) -> str {
+  let b = std.bytes.of_str(text)
+  let i: u64 = 0
+  while i < b.len() {
+    let len = p_currency_at(b.view_of(), i)
+    if len > 0 {
+      let cand = std.text.from_utf8_slice(b.view_of()[i..i + len]) catch { std.Malformed { .. } => "" }
+      let up = p_upper_str(cand)
+      if up == "R$" || up == "BRL" || up == "RUB" || up == "PLN" || up == "SEK" || up == "NOK" || up == "DKK" || up == "TRY" || cand == "₽" || cand == "zł" || cand == "kr" || cand == "₺" {
+        return ","
+      }
+      if up == "EUR" || up == "CHF" || cand == "€" { return "." }
+      return "."
+    }
+    i += 1
+  }
+  ""
+}
+
+priv fn p_scale(word: str) -> f64 {
+  let w = p_lower_str(word)
+  if w == "thousand" || w == "mil" || w == "tausend" || w == "тыс" || w == "千" { return 1000.0 }
+  if w == "万" || w == "萬" { return 10000.0 }
+  if w == "lakh" || w == "lakhs" { return 100000.0 }
+  if w == "crore" || w == "crores" { return 10000000.0 }
+  if w == "million" || w == "millions" || w == "mio" || w == "mln" || w == "millón" || w == "millones" || w == "milhão" || w == "milhões" || w == "milione" || w == "milioni" || w == "млн" { return 1000000.0 }
+  if w == "亿" || w == "億" { return 100000000.0 }
+  if w == "billion" || w == "billions" || w == "milliard" || w == "milliards" || w == "milliarde" || w == "milliarden" || w == "mrd" || w == "miliardo" || w == "miliardi" || w == "млрд" { return 1000000000.0 }
+  if w == "trillion" { return 1000000000000.0 }
+  if w == "k" { return 1000.0 }
+  if w == "m" { return 1000000.0 }
+  if w == "b" || w == "bn" { return 1000000000.0 }
+  0.0
+}
+
+priv fn p_has_counted(context: str) -> bool {
+  let c = p_lower_str(context)
+  for w in ["money", "price", "invoice", "revenue", "cost", "count", "quantity", "population", "people", "items", "units", "users", "downloads"] {
+    if c.contains(w) { return true }
+  }
+  false
+}
+
+// Parse a written magnitude. Returns None when the text does not settle one value.
+pub fn d1_parse_number(raw: str, context: str, have_unit: bool, unit: str) -> Option<f64> {
+  let ctx = context.clone()
+  if have_unit && !unit.trim().is_empty() { ctx.push("\n"); ctx.push(unit) }
+  let text0 = raw.trim().replace("\u{2212}", "-").replace("\u{a0}", " ").replace("\u{202f}", " ")
+  let text1 = text0.trim()
+  let text2 = if text1.ends_with("%") { text1[0..text1.len() - 1].trim() } else { text1.clone() }
+  let negative = text2.starts_with("(") && text2.ends_with(")") && text2.len() >= 2
+  let mut_text = if negative { text2[1..text2.len() - 1].trim() } else { text2.clone() }
+  let had_currency = false
+  let sign = ""
+  let steps: u64 = 0
+  while steps < 2 {
+    if mut_text.is_empty() { break }
+    let b = std.bytes.of_str(mut_text)
+    let pl = p_currency_len_end(b.view_of(), b.len())
+    let sl = p_currency_at(b.view_of(), 0)
+    if sl > 0 {
+      had_currency = true
+      mut_text = mut_text[sl..mut_text.len()].trim()
+    } else if pl > 0 {
+      had_currency = true
+      mut_text = mut_text[0..mut_text.len() - pl].trim()
+    } else if mut_text.starts_with("-") || mut_text.starts_with("+") {
+      sign = mut_text[0..1].clone()
+      mut_text = mut_text[1..mut_text.len()].trim()
+    } else { break }
+    steps += 1
+  }
+  if negative && sign.len() > 0 { return .None }
+  // Detached scale word at the end, e.g. "2 million" or "1,5 тыс".
+  let mut_scale: f64 = 1.0
+  let mut_core = mut_text.clone()
+  // find last whitespace
+  let last_ws: i64 = -1
+  for i in 0u64..mut_core.len() { if p_is_space(mut_core.byte(i)) { last_ws = i.to_i64() } }
+  if last_ws >= 0 && last_ws.to_u64() + 1 < mut_core.len() {
+    let word = mut_core[last_ws.to_u64() + 1..mut_core.len()].trim()
+    let w2 = if word.ends_with(".") { word[0..word.len() - 1].clone() } else { word.clone() }
+    let sc = p_scale(w2)
+    if sc > 0.0 { mut_scale = sc; mut_core = mut_core[0..last_ws.to_u64()].trim() }
+  } else {
+    // Attached suffix k/m/b/bn (only beside currency or a counted context).
+    if mut_core.len() > 1 {
+      let last = p_lower(mut_core.byte(mut_core.len() - 1))
+      if last == 107u8 || last == 109u8 || last == 98u8 {
+        let tail = if mut_core.len() >= 2 && p_lower(mut_core.byte(mut_core.len() - 2)) == 98u8 && last == 110u8 { "bn" } else { mut_core[mut_core.len() - 1..mut_core.len()].clone() }
+        let sc = p_scale(tail)
+        if sc > 0.0 && (had_currency || p_has_counted(ctx)) {
+          mut_scale = sc
+          mut_core = mut_core[0..mut_core.len() - tail.len()].trim()
+        }
+      }
+    }
+  }
+  // Keep only digits, '.', ',', spaces and apostrophes.
+  let digits: Vec<u8> = []
+  for i in 0u64..mut_core.len() {
+    let c = mut_core.byte(i)
+    if p_is_digit(c) || c == 46u8 || c == 44u8 || c == 32u8 || c == 39u8 {
+      digits.push(c)
+    } else { return .None }
+  }
+  if digits.len() == 0 { return .None }
+  let ds = std.text.from_utf8_slice(digits.view_of()) catch { std.Malformed { .. } => return .None }
+  // Drop spaces/apostrophes (grouping only).
+  let compact_a = ds.replace(" ", "").replace("'", "").replace("’", "")
+  if compact_a.len() == 0 { return .None }
+  let dots: u64 = 0
+  let commas: u64 = 0
+  let last_dot: i64 = -1
+  let last_comma: i64 = -1
+  for i in 0u64..compact_a.len() {
+    let c = compact_a.byte(i)
+    if c == 46u8 { dots += 1; last_dot = i.to_i64() }
+    if c == 44u8 { commas += 1; last_comma = i.to_i64() }
+    if !p_is_digit(c) && c != 46u8 && c != 44u8 { return .None }
+  }
+  let out: str = ""
+  if dots > 0 && commas > 0 {
+    let dec = if last_dot > last_comma { 46u8 } else { 44u8 }
+    let grp = if dec == 46u8 { 44u8 } else { 46u8 }
+    for i in 0u64..compact_a.len() {
+      let c = compact_a.byte(i)
+      if c == grp { continue }
+      if c == dec { out.push(".") } else { out.push_byte(c) }
+    }
+  } else if dots > 1 {
+    for i in 0u64..compact_a.len() {
+      let c = compact_a.byte(i)
+      if c != 46u8 { out.push_byte(c) }
+    }
+  } else if commas > 1 {
+    for i in 0u64..compact_a.len() {
+      let c = compact_a.byte(i)
+      if c != 44u8 { out.push_byte(c) }
+    }
+  } else if dots == 0 && commas == 0 {
+    out = compact_a.clone()
+  } else {
+    let mark = if dots == 1 { 46u8 } else { 44u8 }
+    let at = if dots == 1 { last_dot.to_u64() } else { last_comma.to_u64() }
+    let after = compact_a.len() - at - 1
+    let before = at
+    let ctx_mark = p_currency_mark(ctx)
+    let is_group = (after == 3 && before >= 1 && before <= 3) && ((had_currency && ctx_mark.len() > 0 && ctx_mark.byte(0) != mark) || (had_currency && dots + commas == 1 && mark == 44u8 && ctx_mark == "."))
+    if is_group {
+      for i in 0u64..compact_a.len() {
+        let c = compact_a.byte(i)
+        if c != mark { out.push_byte(c) }
+      }
+    } else {
+      if mark == 44u8 {
+        // A lone comma with a '.' context groups; otherwise it is a decimal mark.
+        if ctx_mark == "." && after == 3 {
+          for i in 0u64..compact_a.len() {
+            let c = compact_a.byte(i)
+            if c != mark { out.push_byte(c) }
+          }
+        } else {
+          for i in 0u64..compact_a.len() {
+            let c = compact_a.byte(i)
+            if i == at { out.push(".") } else { out.push_byte(c) }
+          }
+        }
+      } else {
+        if ctx_mark == "," && after == 3 {
+          for i in 0u64..compact_a.len() {
+            let c = compact_a.byte(i)
+            if c != mark { out.push_byte(c) }
+          }
+        } else { out = compact_a.clone() }
+      }
+    }
+  }
+  if out.len() == 0 || out.starts_with(".") || out.ends_with(".") { return .None }
+  let val = std.num.parse_f64(out) catch { _ => return .None }
+  let signed = if negative || sign == "-" { -val } else { val }
+  let result = signed * mut_scale
+  if !std.f64.is_finite(result) { return .None }
+  .Some(result)
+}
+
+// ---------------------------------------------------------------------------
+// Dates
+
+priv fn p_pad2(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+priv fn p_pad4(n: u64) -> str { if n < 10 { "000$n" } else if n < 100 { "00$n" } else if n < 1000 { "0$n" } else { "$n" } }
+
+priv fn p_days_in(y: u64, m: u64) -> u64 {
+  if m == 2 {
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+    if leap { return 29 }
+    return 28
+  }
+  if m == 4 || m == 6 || m == 9 || m == 11 { return 30 }
+  31
+}
+
+priv fn p_make_date(y: u64, m: u64, d: u64) -> Option<str> {
+  if y < 1 || y > 9999 || m < 1 || m > 12 || d < 1 || d > p_days_in(y, m) { return .None }
+  .Some("${p_pad4(y)}-${p_pad2(m)}-${p_pad2(d)}")
+}
+
+priv fn p_month(name: str) -> u64 {
+  let n = p_lower_str(name)
+  if n == "january" || n == "janvier" || n == "januar" || n == "enero" || n == "gennaio" || n == "janeiro" || n == "januari" || n == "stycznia" || n == "jan" || n == "janv" { return 1 }
+  if n == "february" || n == "fevrier" || n == "februar" || n == "febrero" || n == "febbraio" || n == "fevereiro" || n == "februari" || n == "lutego" || n == "feb" || n == "fevr" { return 2 }
+  if n == "march" || n == "mars" || n == "marz" || n == "marzo" || n == "marco" || n == "maart" || n == "marca" || n == "kwietnia" || n == "mar" { return 3 }
+  if n == "april" || n == "avril" || n == "abril" || n == "aprile" || n == "kwiecien" || n == "apr" { return 4 }
+  if n == "may" || n == "mai" || n == "mayo" || n == "maggio" || n == "maio" || n == "mei" || n == "maja" { return 5 }
+  if n == "june" || n == "juin" || n == "juni" || n == "junio" || n == "giugno" || n == "junho" || n == "czerwca" || n == "jun" { return 6 }
+  if n == "july" || n == "juillet" || n == "juli" || n == "julio" || n == "luglio" || n == "julho" || n == "lipca" || n == "jul" || n == "juil" { return 7 }
+  if n == "august" || n == "aout" || n == "agosto" || n == "augustus" || n == "augusti" || n == "sierpnia" || n == "aug" { return 8 }
+  if n == "september" || n == "septembre" || n == "septiembre" || n == "settembre" || n == "setembro" || n == "wrzesnia" || n == "sep" || n == "sept" { return 9 }
+  if n == "october" || n == "octobre" || n == "oktober" || n == "octubre" || n == "ottobre" || n == "outubro" || n == "pazdziernika" || n == "oct" { return 10 }
+  if n == "november" || n == "novembre" || n == "noviembre" || n == "novembro" || n == "listopada" || n == "nov" { return 11 }
+  if n == "december" || n == "decembre" || n == "dezember" || n == "diciembre" || n == "dicembre" || n == "dezembro" || n == "grudnia" || n == "dec" { return 12 }
+  0
+}
+
+priv fn p_date_order(context: str) -> str {
+  let c = p_lower_str(context)
+  if c.contains("dd/mm/yyyy") || c.contains("dd.mm.yyyy") || c.contains("jj/mm/aaaa") || c.contains("tt.mm.jjjj") { return "dmy" }
+  if c.contains("mm/dd/yyyy") || c.contains("mm.dd.yyyy") { return "mdy" }
+  if c.contains("\"locale\": \"en") || c.contains("language\": \"en") || c.contains("lang\": \"en") { return "mdy" }
+  if c.contains("locale") || c.contains("language") || c.contains("lang") { return "dmy" }
+  ""
+}
+
+pub fn d1_parse_date(raw: str, context: str) -> Option<str> {
+  let text = raw.trim()
+  if text.is_empty() { return .None }
+  // date + time
+  let sep: i64 = -1
+  for i in 0u64..text.len() { if text.byte(i) == 84u8 || text.byte(i) == 32u8 { sep = i.to_i64(); break } }
+  if sep >= 0 && sep.to_u64() + 1 < text.len() {
+    let tail = text[sep.to_u64() + 1..text.len()].clone()
+    if tail.contains(":") {
+      let base = d1_parse_date(text[0..sep.to_u64()].clone(), context)
+      if base is .None { return .None }
+      let clk = if tail.len() == 4 && tail.byte(1) == 58u8 { "0${tail}" } else { tail }
+      return .Some("${base.unwrap_or("")}T$clk")
+    }
+  }
+  // numeric date
+  let sep_ch: u8 = 0
+  if text.contains("-") { sep_ch = 45u8 } else if text.contains("/") { sep_ch = 47u8 } else if text.contains(".") { sep_ch = 46u8 }
+  if sep_ch != 0 && !text.contains(":") {
+    let parts = text.split(if sep_ch == 45u8 { "-" } else if sep_ch == 47u8 { "/" } else { "." })
+    if parts.len() == 3 {
+      let all_digits = true
+      for p in parts {
+        if p.is_empty() { all_digits = false }
+        for i in 0u64..p.len() { if !p_is_digit(p.byte(i)) { all_digits = false } }
+      }
+      if all_digits && parts[0].len() <= 4 && parts[1].len() <= 2 && parts[2].len() <= 4 {
+        let a = std.num.parse_u64(parts[0].clone()) catch { _ => 0u64 }
+        let b = std.num.parse_u64(parts[1].clone()) catch { _ => 0u64 }
+        let cc = std.num.parse_u64(parts[2].clone()) catch { _ => 0u64 }
+        if parts[0].len() == 4 { return p_make_date(a, b, cc) }
+        if parts[2].len() == 4 {
+          let order = p_date_order(context)
+          let prefer_dmy = order != "mdy"
+          if order == "" {
+            let ok_d = p_make_date(cc, b, a)
+            let ok_m = p_make_date(cc, a, b)
+            if ok_d is .Some(_) && ok_m is .Some(_) { return .None }
+            if ok_d is .Some(s) { return .Some(s) }
+            return ok_m
+          }
+          if prefer_dmy { return p_make_date(cc, b, a) }
+          return p_make_date(cc, a, b)
+        }
+        if parts[2].len() == 2 {
+          // Never invent a century: take it from a complete 4-digit date in context.
+          let cent: i64 = -1
+          // scan for 4 consecutive digits in context
+          let cb = std.bytes.of_str(context)
+          let i: u64 = 0
+          while i + 4 <= cb.len() {
+            let ok = p_is_digit(cb[i]) && p_is_digit(cb[i + 1]) && p_is_digit(cb[i + 2]) && p_is_digit(cb[i + 3]) && (i == 0 || !p_is_digit(cb[i - 1])) && (i + 4 >= cb.len() || !p_is_digit(cb[i + 4]))
+            if ok {
+              let yr = std.num.parse_u64(text_from_bytes(cb.view_of()[i..i + 4])) catch { _ => 0u64 }
+              let cc0 = (yr / 100) * 100
+              if cent >= 0 && cent != cc0.to_i64() { return .None }
+              cent = cc0.to_i64()
+            }
+            i += 1
+          }
+          if cent < 0 { return .None }
+          let year = cent.to_u64() + cc
+          let order = p_date_order(context)
+          if order == "mdy" { return p_make_date(year, a, b) }
+          return p_make_date(year, b, a)
+        }
+      }
+    }
+  }
+  // CJK date: YYYY年M月D日
+  if (text.contains("年") || text.contains("년")) && (text.contains("月") || text.contains("월")) {
+    let nums: Vec<str> = []
+    let cur = ""
+    for i in 0u64..text.len() {
+      let c = text.byte(i)
+      if p_is_digit(c) { cur.push_byte(c) } else { if !cur.is_empty() { nums.push(cur.clone()); cur = "" } }
+    }
+    if !cur.is_empty() { nums.push(cur.clone()) }
+    if nums.len() >= 3 {
+      let y = std.num.parse_u64(nums[0].clone()) catch { _ => 0u64 }
+      let m = std.num.parse_u64(nums[1].clone()) catch { _ => 0u64 }
+      let d = std.num.parse_u64(nums[2].clone()) catch { _ => 0u64 }
+      return p_make_date(y, m, d)
+    }
+  }
+  // word date
+  let folded = p_lower_str(text).replace(",", " ").replace(".", " ").replace(" de ", " ").replace(" of ", " ").replace(" the ", " ")
+  let toks = folded.split(" ")
+  let words: Vec<str> = []
+  for t in toks { if !t.is_empty() { words.push(t.clone()) } }
+  let mi: i64 = -1
+  for i in 0u64..words.len() {
+    if p_month(words[i]) > 0 { mi = i.to_i64(); break }
+  }
+  if mi >= 0 {
+    let month = p_month(words[mi.to_u64()])
+    let day_s: str = ""
+    let year_s: str = ""
+    if mi == 0 && words.len() >= 3 { day_s = words[1].clone(); year_s = words[2].clone() }
+    else if mi == 1 && words.len() >= 3 { day_s = words[0].clone(); year_s = words[2].clone() }
+    else if mi >= 1 && words.len() >= 3 { day_s = words[0].clone(); year_s = words[2].clone() }
+    if day_s.len() > 0 && year_s.len() == 4 && p_all_digits(day_s) && p_all_digits(year_s) {
+      let d = std.num.parse_u64(day_s) catch { _ => 0u64 }
+      let y = std.num.parse_u64(year_s) catch { _ => 0u64 }
+      return p_make_date(y, month, d)
+    }
+  }
+  .None
+}
+
+priv fn text_from_bytes(b: [u8]) -> str {
+  std.text.from_utf8_slice(b) catch { std.Malformed { .. } => "" }
+}
+
+// ---------------------------------------------------------------------------
+// JSON string spans (for pointer read paths)
+
+priv fn p_json_unescape(s: str) -> str {
+  let quote = "\""
+  let wrapped = "$quote$s$quote"
+  let v = std.json.Value.parse(wrapped) catch { std.json.Bad { .. } => return s.clone() }
+  if v.as_str() is .Some(out) { return out }
+  s.clone()
+}
+
+priv fn p_skip_ws(b: [u8], at: u64) -> u64 {
+  let i = at
+  while i < b.len() && p_is_space(b[i]) { i += 1 }
+  i
+}
+
+priv fn p_skip_string(b: [u8], at: u64) -> u64 {
+  let i = at + 1
+  while i < b.len() {
+    let c = b[i]
+    if c == 92u8 { i += 2; continue }
+    if c == 34u8 { return i + 1 }
+    i += 1
+  }
+  b.len()
+}
+
+priv fn p_json_value(b: [u8], at0: u64, move path: str, mut out: Vec<D1JsonPath>) -> u64 {
+  let at = p_skip_ws(b, at0)
+  if at >= b.len() { return at }
+  let c = b[at]
+  if c == 123u8 {
+    let i = p_skip_ws(b, at + 1)
+    if i < b.len() && b[i] == 125u8 { return i + 1 }
+    while i < b.len() {
+      let i2 = p_skip_ws(b, i)
+      if i2 >= b.len() || b[i2] != 34u8 { return b.len() }
+      let kend = p_skip_string(b, i2)
+      let rawk = text_from_bytes(b[i2 + 1..kend - 1])
+      let key = p_json_unescape(rawk).replace("~", "~0").replace("/", "~1")
+      let i3 = p_skip_ws(b, kend)
+      if i3 >= b.len() || b[i3] != 58u8 { return b.len() }
+      let np = "$path/$key"
+      let after = p_json_value(b, i3 + 1, move np, mut out)
+      let i4 = p_skip_ws(b, after)
+      if i4 < b.len() && b[i4] == 44u8 { i = i4 + 1; continue }
+      if i4 < b.len() && b[i4] == 125u8 { return i4 + 1 }
+      return b.len()
+    }
+    return b.len()
+  }
+  if c == 91u8 {
+    let i = p_skip_ws(b, at + 1)
+    if i < b.len() && b[i] == 93u8 { return i + 1 }
+    let idx: u64 = 0
+    while i < b.len() {
+      let np = "$path/$idx"
+      let after = p_json_value(b, i, move np, mut out)
+      idx += 1
+      let i4 = p_skip_ws(b, after)
+      if i4 < b.len() && b[i4] == 44u8 { i = i4 + 1; continue }
+      if i4 < b.len() && b[i4] == 93u8 { return i4 + 1 }
+      return b.len()
+    }
+    return b.len()
+  }
+  if c == 34u8 {
+    let end = p_skip_string(b, at)
+    out.push(D1JsonPath { start: at + 1, end: end - 1, path: path })
+    return end
+  }
+  let i = at
+  while i < b.len() {
+    let d = b[i]
+    if d == 44u8 || d == 93u8 || d == 125u8 || p_is_space(d) { break }
+    i += 1
+  }
+  i
+}
+
+pub fn d1_json_paths(text: str) -> Vec<D1JsonPath> {
+  let out: Vec<D1JsonPath> = []
+  let b = std.bytes.of_str(text)
+  let _end = p_json_value(b.view_of(), 0, "".clone(), mut out)
+  out
+}

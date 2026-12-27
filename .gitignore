@@ -1,0 +1,40 @@
+# Blood compiler store & build outputs
+.blood/
+build/
+target/
+*.o
+*.a
+*.dylib
+*.metallib
+blood_cpp
+bcpp
+gate0_*
+gate1_*
+llama-blood-server
+src/kernels/cuda/kernels.fatbin
+src/kernels/cuda/kernels_fatbin.h
+src/kernels/vulkan/*.spv
+src/kernels/vulkan/vulkan_spirv.h
+
+# Large model weights & third-party baseline binaries
+models/
+*.gguf
+bench/baseline/
+bench/probes/
+bench/results/*.tmp
+vendor/
+
+# Python / macOS
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+
+# Gate 0 & test artifacts
+gate0/data/
+gate0/out/
+verify-output/
+tests/fixtures/
+
+# Local working notes
+HANDOFF*

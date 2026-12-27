@@ -1,0 +1,89 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+layout(push_constant, std430) uniform PC { uint c[5]; uint p[10]; uint o[8]; } pc;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set=0, binding=0) readonly buffer B0 { vec4 v[]; } b0; // o (matmul output)
+layout(std430, set=0, binding=1) readonly buffer B1 { vec4 v[]; } b1; // w1 (norm weights)
+layout(std430, set=0, binding=2) buffer B2 { vec4 v[]; } b2;        // x (residual, updated)
+layout(std430, set=0, binding=3) readonly buffer B3 { vec4 v[]; } b3; // w2 (next norm weights)
+layout(std430, set=0, binding=4) writeonly buffer B4 { vec4 v[]; } b4; // xn (out)
+
+shared float sh[8];
+
+// Fuses `rms_norm(o) * w1` and `x += o2; xn = rms_norm(x) * w2` into one dispatch with
+// the same per-thread sums, subtree order and per-element expressions as rms_norm +
+// add_rms_norm, so results are bit-identical.
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint lane = gl_SubgroupInvocationID;
+  uint warp = gl_SubgroupID;
+  uint nwarp = gl_NumSubgroups;
+  uint row = gl_WorkGroupID.x;
+  uint nrows = pc.p[0], n_embd = pc.p[1];
+  float eps = uintBitsToFloat(pc.p[2]);
+  if (row >= nrows) return;
+  uint n4 = n_embd >> 2;
+  uint oo = pc.o[0] >> 4;
+  uint w1b = pc.o[1] >> 4;
+  uint xb = pc.o[2] >> 4;
+  uint w2b = pc.o[3] >> 4;
+  uint nb = pc.o[4] >> 4;
+  uint roff = row * n4;
+
+  float sum1 = 0.0;
+  for (uint i = tid; i < n4; i += 256u) {
+    vec4 v = b0.v[oo + roff + i];
+    sum1 += dot(v, v);
+  }
+  float ws = subgroupAdd(sum1);
+  if (lane == 0u) sh[warp] = ws;
+  barrier();
+  float total = 0.0;
+  for (uint i = 0u; i < nwarp; i++) total += sh[i];
+  float inv1 = inversesqrt(total / float(n_embd) + eps);
+
+  float sum2 = 0.0;
+  vec4 xv0 = vec4(0.0), xv1 = vec4(0.0);
+  bool fast = n4 <= 512u;
+  if (fast) {
+    if (tid < n4) {
+      vec4 v = b0.v[oo + roff + tid];
+      vec4 o2 = v * inv1 * b1.v[w1b + tid];
+      xv0 = b2.v[xb + roff + tid] + o2;
+      b2.v[xb + roff + tid] = xv0;
+      sum2 += dot(xv0, xv0);
+    }
+    if (tid + 256u < n4) {
+      vec4 v = b0.v[oo + roff + tid + 256u];
+      vec4 o2 = v * inv1 * b1.v[w1b + tid + 256u];
+      xv1 = b2.v[xb + roff + tid + 256u] + o2;
+      b2.v[xb + roff + tid + 256u] = xv1;
+      sum2 += dot(xv1, xv1);
+    }
+  } else {
+    for (uint i = tid; i < n4; i += 256u) {
+      vec4 v = b0.v[oo + roff + i];
+      vec4 o2 = v * inv1 * b1.v[w1b + i];
+      vec4 xnw = b2.v[xb + roff + i] + o2;
+      b2.v[xb + roff + i] = xnw;
+      sum2 += dot(xnw, xnw);
+    }
+  }
+  barrier();
+  ws = subgroupAdd(sum2);
+  if (lane == 0u) sh[warp] = ws;
+  barrier();
+  total = 0.0;
+  for (uint i = 0u; i < nwarp; i++) total += sh[i];
+  float inv2 = inversesqrt(total / float(n_embd) + eps);
+
+  if (fast) {
+    if (tid < n4) b4.v[nb + roff + tid] = xv0 * inv2 * b3.v[w2b + tid];
+    if (tid + 256u < n4) b4.v[nb + roff + tid + 256u] = xv1 * inv2 * b3.v[w2b + tid + 256u];
+  } else {
+    for (uint i = tid; i < n4; i += 256u) {
+      b4.v[nb + roff + i] = b2.v[xb + roff + i] * inv2 * b3.v[w2b + i];
+    }
+  }
+}

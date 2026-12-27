@@ -1,0 +1,214 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+layout(push_constant, std430) uniform PC { uint c[5]; uint p[10]; uint o[8]; } pc;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set=0, binding=0) readonly buffer B0 { float x[]; } b0;
+layout(std430, set=0, binding=1) readonly buffer B1 { uint w[]; } b1;
+layout(std430, set=0, binding=2) readonly buffer B2 { uvec2 w2[]; } b2;
+layout(std430, set=0, binding=3) buffer B3 { float x[]; } b3;
+layout(std430, set=0, binding=5) readonly buffer B5 { uint x[]; } b5;
+
+shared vec2 qv[256];
+shared float sw[1024];
+shared uint slots[256];
+shared float red[32];
+shared float red2[32];
+shared float vp[4096];
+
+void main() {
+  uint H = pc.p[1], G = pc.p[2], D = pc.p[3], cap = pc.p[4], window = pc.p[6];
+  uint pos0 = b5.x[0];
+  uint total0 = pos0 + 1u;
+  uint splits = total0 >= 4096u ? 16u : total0 >= 1536u ? 8u : total0 >= 384u ? 4u : 1u;
+  // Phase from pipeline consts (merge runs on a second pipeline object over this shader
+  // with c[0]=1), so grids stay band-sized and token-invariant within a band.
+  uint phase = pc.c[0];
+  float scale = uintBitsToFloat(pc.p[7]);
+  uint oo = pc.o[3] >> 2;
+  uint qo = pc.o[0] >> 2, ko = pc.o[1], vo = pc.o[2];
+
+  // Merge phase: combine the `splits` partial softmax states for one output head.
+  if (phase == 1u) {
+    uint h = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (tid < D) {
+      uint rel = oo + H * D;
+      float M = -3.4e38;
+      for (uint s = 0u; s < splits; s++)
+        M = max(M, b3.x[rel + (s * H + h) * (D + 2u)]);
+      float Z = 0.0, acc = 0.0;
+      for (uint s = 0u; s < splits; s++) {
+        uint b = rel + (s * H + h) * (D + 2u);
+        float zs = b3.x[b + 1u];
+        if (zs > 0.0) {
+          float w = exp(b3.x[b] - M);
+          Z += w * zs;
+          acc += w * b3.x[b + 2u + tid];
+        }
+      }
+      b3.x[oo + h * D + tid] = Z > 0.0 ? acc / Z : 0.0;
+    }
+    return;
+  }
+
+  uint tid = gl_LocalInvocationID.x;
+  uint lane = gl_SubgroupInvocationID;
+  uint warp = gl_SubgroupID;
+  uint nwarp = gl_NumSubgroups;
+  uint gid = gl_WorkGroupID.x;
+  uint g = gid % G;
+  uint s = gid / G;
+  if (s >= splits) return;
+
+  uint hw = D >> 1;                       // half2 pairs per head (64 for D=128)
+  uint qbase = qo + g * 4u * D;
+  uint qpairs = 4u * hw;
+  for (uint i = tid; i < qpairs; i += 256u)
+    qv[i] = vec2(b0.x[qbase + 2u * i], b0.x[qbase + 2u * i + 1u]);
+  barrier();
+  vec2 ql0 = qv[lane];
+  vec2 ql1 = qv[hw + lane];
+  vec2 ql2 = qv[2u * hw + lane];
+  vec2 ql3 = qv[3u * hw + lane];
+  vec2 qh0 = vec2(0.0), qh1 = vec2(0.0), qh2 = vec2(0.0), qh3 = vec2(0.0);
+  if (hw > 32u) {
+    qh0 = qv[lane + 32u];
+    qh1 = qv[hw + lane + 32u];
+    qh2 = qv[2u * hw + lane + 32u];
+    qh3 = qv[3u * hw + lane + 32u];
+  }
+
+  uint h = g * 4u;
+  uint kvbase = g * cap * D;
+  uint pos = pos0;
+  uint start = window == 0u ? 0u : (pos + 1u > window ? pos + 1u - window : 0u);
+  uint total = pos - start + 1u;
+  uint t0 = (total * s) / splits;
+  uint t1 = (total * (s + 1u)) / splits;
+
+  float m[4];
+  float z[4];
+  float outv[16];
+  for (int i = 0; i < 4; i++) { m[i] = -3.4e38; z[i] = 0.0; }
+  for (int i = 0; i < 16; i++) outv[i] = 0.0;
+
+  uint kq_base = ko >> 2;
+  uint tg = tid >> 5;
+  uint pair4 = tid & 31u;
+  uint d4 = 4u * pair4;
+  uint vbase = (vo >> 3) + ((kvbase + d4) >> 2);
+
+  for (uint blk = 0u; blk < t1 - t0; blk += 256u) {
+    uint nb = t1 - t0 - blk;
+    if (nb > 256u) nb = 256u;
+    // Scores: each warp computes 4 query-head dots for one token, sharing the K load.
+    for (uint t = warp; t < 256u; t += nwarp) {
+      float sc0 = -3.4e38, sc1 = -3.4e38, sc2 = -3.4e38, sc3 = -3.4e38;
+      uint slot = 0u;
+      if (t < nb) {
+        uint si = t0 + blk + t;
+        uint j = start + si;
+        slot = window == 0u ? j : (j % cap);
+        uint kq = kq_base + ((kvbase + slot * D) >> 1);
+        vec2 kv0 = unpackHalf2x16(b1.w[kq + lane]);
+        float d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;
+        d0 += ql0.x * kv0.x; d0 += ql0.y * kv0.y;
+        d1 += ql1.x * kv0.x; d1 += ql1.y * kv0.y;
+        d2 += ql2.x * kv0.x; d2 += ql2.y * kv0.y;
+        d3 += ql3.x * kv0.x; d3 += ql3.y * kv0.y;
+        if (hw > 32u) {
+          vec2 kv1 = unpackHalf2x16(b1.w[kq + lane + 32u]);
+          d0 += qh0.x * kv1.x; d0 += qh0.y * kv1.y;
+          d1 += qh1.x * kv1.x; d1 += qh1.y * kv1.y;
+          d2 += qh2.x * kv1.x; d2 += qh2.y * kv1.y;
+          d3 += qh3.x * kv1.x; d3 += qh3.y * kv1.y;
+        }
+        sc0 = subgroupAdd(d0) * scale;
+        sc1 = subgroupAdd(d1) * scale;
+        sc2 = subgroupAdd(d2) * scale;
+        sc3 = subgroupAdd(d3) * scale;
+      }
+      if (lane == 0u) {
+        sw[t] = sc0;
+        sw[256u + t] = sc1;
+        sw[512u + t] = sc2;
+        sw[768u + t] = sc3;
+        slots[t] = slot;
+      }
+    }
+    barrier();
+    float sc[4];
+    sc[0] = sw[tid];
+    sc[1] = sw[256u + tid];
+    sc[2] = sw[512u + tid];
+    sc[3] = sw[768u + tid];
+    for (int lh = 0; lh < 4; lh++) {
+      float wm = subgroupMax(sc[lh]);
+      if (lane == 0u) red[lh * 8 + warp] = wm;
+    }
+    barrier();
+    float wv[4];
+    float alpha[4];
+    for (int lh = 0; lh < 4; lh++) {
+      float cm = red[lh * 8];
+      for (uint i = 1u; i < nwarp; i++) cm = max(cm, red[lh * 8 + i]);
+      float nm = max(m[lh], cm);
+      alpha[lh] = z[lh] > 0.0 ? exp(m[lh] - nm) : 0.0;
+      wv[lh] = exp(sc[lh] - nm);
+      m[lh] = nm;
+      sw[lh * 256u + tid] = wv[lh];
+    }
+    for (int lh = 0; lh < 4; lh++) {
+      float ws = subgroupAdd(wv[lh]);
+      if (lane == 0u) red2[lh * 8 + warp] = ws;
+    }
+    barrier();
+    for (int lh = 0; lh < 4; lh++) {
+      float cs = 0.0;
+      for (uint i = 0u; i < nwarp; i++) cs += red2[lh * 8 + i];
+      z[lh] = z[lh] * alpha[lh] + cs;
+      for (int c = 0; c < 4; c++) outv[lh * 4 + c] *= alpha[lh];
+    }
+    // Values: one V load shared by all 4 heads.
+    if (d4 < D) {
+      uint tg0 = tg * 32u;
+      for (uint i = 0u; i < 32u; i++) {
+        uint t = tg0 + i;
+        if (t >= nb) break;
+        uint sl = slots[t];
+        uvec2 vv = b2.w2[vbase + sl * (D >> 2)];
+        vec2 va = unpackHalf2x16(vv.x);
+        vec2 vb = unpackHalf2x16(vv.y);
+        float w0 = sw[t], w1 = sw[256u + t], w2 = sw[512u + t], w3 = sw[768u + t];
+        outv[0] += w0 * va.x; outv[1] += w0 * va.y; outv[2] += w0 * vb.x; outv[3] += w0 * vb.y;
+        outv[4] += w1 * va.x; outv[5] += w1 * va.y; outv[6] += w1 * vb.x; outv[7] += w1 * vb.y;
+        outv[8] += w2 * va.x; outv[9] += w2 * va.y; outv[10] += w2 * vb.x; outv[11] += w2 * vb.y;
+        outv[12] += w3 * va.x; outv[13] += w3 * va.y; outv[14] += w3 * vb.x; outv[15] += w3 * vb.y;
+      }
+    }
+    barrier();
+  }
+
+  for (int lh = 0; lh < 4; lh++)
+    for (int c = 0; c < 4; c++)
+      vp[(lh * 4 + c) * 256u + tg * 32u + pair4] = outv[lh * 4 + c];
+  barrier();
+  if (tid < (D >> 2)) {
+    for (int lh = 0; lh < 4; lh++) {
+      uint hh = h + lh;
+      uint pb = oo + H * D + (s * H + hh) * (D + 2u);
+      for (int c = 0; c < 4; c++) {
+        float acc = 0.0;
+        for (uint wg = 0u; wg < 8u; wg++) acc += vp[(lh * 4 + c) * 256u + wg * 32u + tid];
+        b3.x[pb + 2u + 4u * tid + c] = acc;
+      }
+    }
+  }
+  if (tid < 4u) {
+    uint hh = h + tid;
+    uint pb = oo + H * D + (s * H + hh) * (D + 2u);
+    b3.x[pb] = m[tid];
+    b3.x[pb + 1u] = z[tid];
+  }
+}

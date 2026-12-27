@@ -1,0 +1,385 @@
+/// Command line entry. `blood_cpp selfcheck` prints Metal and shader errors in full; `blood_cpp info MODEL` prints the model config;
+/// `blood_cpp tokenize MODEL FILE` prints the token IDs of a text file;
+/// `blood_cpp generate MODEL (--file PROMPT | --prompt TEXT) -n N [--chat] [SAMPLING] [--ignore-eos] [--json]` streams
+/// tokens as they come, greedy unless `--chat` or a sampling flag is given;
+/// `blood_cpp agents MODEL --prefix FILE --suffixes FILE -n N [SAMPLING] [--ignore-eos] [--json] [--demo]` runs 1 to 16 agents on one shared prefix;
+/// `--demo` shows them live, one pane each.
+namespace bcpp
+
+priv fn selfcheck() needs { GpuSys, std.sys.Stdio } fails { GpuError } {
+    let g = Gpu.open()?
+    std.sys.Stdio.eprintln("shaders ok, max buffer ${g.info(0)}, page size ${g.info(5)}")
+}
+
+priv fn info(path: str) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails { GpuError } {
+    let g = Gpu.open()?
+    let head = read_head_file(path)?
+    if (gguf.get_str(head, "general.architecture") ?? "") == "lfm3" {
+        let m = Lfm3Model.open(g, path)?
+        let text = m.info_text()
+        try { std.sys.Stdio.write_out(std.bytes.of_str(text))? } catch {
+            std.sys.IoError { .. } => fail GpuError { message: "cannot write to stdout" }
+        }
+        return
+    }
+    let m = Model.open(g, path)?
+    let text = m.info_text()
+    try { std.sys.Stdio.write_out(std.bytes.of_str(text))? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "cannot write to stdout" }
+    }
+}
+
+/// Prints the token IDs of the UTF-8 text in `file`, BOS first if the model wants one, as a JSON array on one line.
+priv fn tokenize(model: str, file: str) needs { std.sys.Fs, std.sys.Stdio } fails { GpuError } {
+    let tok = Tokenizer.from_file(model)?
+    let text = try { std.sys.Fs.read_text(file)? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "cannot read $file" },
+        std.Malformed { .. } => fail GpuError { message: "$file is not UTF-8" },
+    }
+    let ids = tok.encode(text, tok.add_bos)
+    let s: str = "["
+    for k in 0u64..ids.len() {
+        if k > 0 { s.push(", ") }
+        s.push("${ids[k]}")
+    }
+    s.push("]\n")
+    try { std.sys.Stdio.write_out(std.bytes.of_str(s))? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "cannot write to stdout" }
+    }
+}
+
+priv fn out(text: str) needs { std.sys.Stdio } fails { GpuError } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str(text))? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "cannot write to stdout" }
+    }
+}
+
+/// Nanoseconds as milliseconds with three decimals.
+priv fn ms(ns: u64) -> str {
+    let us = ns / 1000
+    let frac = us % 1000
+    let pad = if frac < 10 { "00" } else if frac < 100 { "0" } else { "" }
+    "${us / 1000}.$pad$frac"
+}
+
+priv fn json_ids(ids: [u32]) -> str {
+    let s: str = "["
+    for k in 0u64..ids.len() {
+        if k > 0 { s.push(", ") }
+        s.push("${ids[k]}")
+    }
+    s.push("]")
+    s
+}
+
+/// The sampling flags of `generate` and `agents`.
+priv const SAMPLE_USAGE: str = "[--temp T] [--top-k K] [--top-p P] [--min-p P] [--repeat-penalty R] [--repeat-last-n N] [--seed S]"
+
+/// llama.cpp's default chain (common.h): temperature 0.8, top-k 40, top-p 0.95, min-p 0.05, no penalty.
+priv fn llama_defaults() -> SampleParams {
+    SampleParams { temperature: 0.8f32, top_k: 40, top_p: 0.95f32, min_p: 0.05f32, repeat_penalty: 1.0f32, repeat_last_n: 64, seed: 0 }
+}
+
+/// Sampling flags seen so far. `any` says one was given; `have_seed` that `--seed` was.
+@derive(Copy)
+priv struct SampleFlags {
+    p: SampleParams
+    any: bool
+    have_seed: bool
+}
+
+priv fn SampleFlags.new() -> SampleFlags { SampleFlags { p: llama_defaults(), any: false, have_seed: false } }
+
+priv fn flag_f32(flag: str, v: str) -> f32 fails { GpuError } {
+    let x = std.num.parse_f32(v) catch { _ => fail GpuError { message: "$flag wants a number, got $v" } }
+    if !std.f32.is_finite(x) { fail GpuError { message: "$flag wants a finite number, got $v" } }
+    x
+}
+
+priv fn flag_u32(flag: str, v: str) -> u32 fails { GpuError } {
+    std.num.parse_u32(v) catch { _ => fail GpuError { message: "$flag wants a whole number, got $v" } }
+}
+
+/// Applies `flag v` when `flag` is a sampling flag, and returns whether it was one.
+priv fn SampleFlags.take(mut f: SampleFlags, flag: str, v: str) -> bool fails { GpuError } {
+    if flag == "--temp" {
+        f.p.temperature = flag_f32(flag, v)?
+    } else if flag == "--top-k" {
+        f.p.top_k = flag_u32(flag, v)?
+    } else if flag == "--top-p" {
+        f.p.top_p = flag_f32(flag, v)?
+    } else if flag == "--min-p" {
+        f.p.min_p = flag_f32(flag, v)?
+    } else if flag == "--repeat-penalty" {
+        f.p.repeat_penalty = flag_f32(flag, v)?
+    } else if flag == "--repeat-last-n" {
+        f.p.repeat_last_n = flag_u32(flag, v)?
+    } else if flag == "--seed" {
+        f.p.seed = std.num.parse_u64(v) catch { _ => fail GpuError { message: "--seed wants a whole number, got $v" } }
+        f.have_seed = true
+    } else {
+        return false
+    }
+    f.any = true
+    true
+}
+
+/// The parameters to run with: greedy when neither `chat` nor a sampling flag asks for sampling,
+/// else llama.cpp's defaults with the flags on top. With no `--seed`, the seed is the clock,
+/// printed to stderr so a run can be repeated.
+priv fn SampleFlags.params(mut f: SampleFlags, chat: bool) -> SampleParams needs { std.sys.Stdio } fails { GpuError } {
+    let p = f.p
+    if p.temperature < 0.0f32 { fail GpuError { message: "--temp must be 0 or more, got ${p.temperature}" } }
+    if p.top_p < 0.0f32 || p.top_p > 1.0f32 { fail GpuError { message: "--top-p must be from 0 to 1, got ${p.top_p}" } }
+    if p.min_p < 0.0f32 || p.min_p > 1.0f32 { fail GpuError { message: "--min-p must be from 0 to 1, got ${p.min_p}" } }
+    if p.repeat_penalty <= 0.0f32 { fail GpuError { message: "--repeat-penalty must be more than 0, got ${p.repeat_penalty}" } }
+    if !f.any && !chat { return SampleParams.greedy() }
+    if !f.have_seed && !p.is_plain_greedy() {
+        p.seed = std.perf.now_ns()
+        std.sys.Stdio.eprintln("seed ${p.seed}")
+    }
+    p
+}
+
+/// Tokens per second as text with one decimal.
+priv fn per_sec(count: u64, ns: u64) -> str {
+    if ns == 0 { return "0.0" }
+    let tenths = count * 10_000_000_000 / ns
+    "${tenths / 10}.${tenths % 10}"
+}
+
+/// What `generate` was asked to do.
+priv struct GenArgs {
+    model: str
+    file: str
+    prompt: str
+    have_prompt: bool
+    n: u32
+    ignore_eos: bool
+    json: bool
+    chat: bool
+    system: str
+    have_system: bool
+    template: str
+    no_think: bool
+    sp: SampleParams
+}
+
+/// Decodes up to `n` tokens after the prompt and writes each one as it arrives. The prompt minus
+/// its last token is prefilled; the last token is the first decode step's input (PLAN.md section 7, M4).
+/// Plain greedy parameters take the GPU argmax and read no logits back.
+priv fn generate(a: GenArgs) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
+    let g = Gpu.open()?
+    let m = Model.open(g, a.model)?
+    let tok = Tokenizer.from_head(m.head)?
+    tok.check_model(m.config.n_vocab)?
+    let text = if a.have_prompt { a.prompt.clone() } else { read_file(a.file)? }
+    let ids: Vec<u32> = []
+    if a.chat {
+        let style = chat_style_for(m.head, a.template)?
+        let msgs: Vec<ChatMsg> = []
+        if a.have_system { msgs.push(ChatMsg { role: ChatRole.System, text: a.system.clone() }) }
+        msgs.push(ChatMsg { role: ChatRole.User, text: text })
+        ids = chat_encode(tok, style, msgs)?
+        if a.no_think { chat_no_think(tok, style, mut ids)? }
+    } else {
+        ids = tok.encode(text, tok.add_bos)
+    }
+    let np = ids.len()
+    if np == 0 { fail GpuError { message: "the prompt has no tokens" } }
+    let n = a.n
+    let sampling = !a.sp.is_plain_greedy()
+    let sampler = Sampler.new(a.sp)
+    if sampling { for t in ids { sampler.accept(t) } }
+    let gr = Graph.open(g, m, (np - 1).to_u32(), n + 1, 1)?
+    gr.set_eog(tok.eog)?
+    let t0 = std.perf.now_ns()
+    gr.prefill(ids[0..np - 1])?
+    let t1 = std.perf.now_ns()
+    let generated: Vec<u32> = []
+    let dec = Utf8Decoder.new()
+    let cur = ids[np - 1]
+    let steps: u64 = 0
+    for s in 0u32..n {
+        let pos = (np - 1).to_u32() + s
+        let t: u32 = 0
+        if sampling {
+            let _argmax = gr.decode_step([cur], [pos], [s + 1], 1)?
+            let row = gr.logits_row(0)?
+            if a.ignore_eos { ban(mut row, tok.eog)? }
+            t = sampler.sample(mut row)?
+            sampler.accept(t)
+        } else {
+            t = gr.decode_step_ex([cur], [pos], [s + 1], 1, a.ignore_eos)?[0]
+        }
+        steps += 1
+        if !a.ignore_eos && tok.is_eog(t) { break }
+        generated.push(t)
+        if !a.json { out(dec.push(tok.token_bytes(t)))? }
+        cur = t
+    }
+    let t2 = std.perf.now_ns()
+    if a.json {
+        out("{\"prompt_ids\": ${json_ids(ids)}, \"tokens\": ${json_ids(generated)}, \"prefill_ms\": ${ms(t1 - t0)}, \"decode_ms\": ${ms(t2 - t1)}}\n")?
+    } else {
+        out("${dec.finish()}\n")?
+    }
+    std.sys.Stdio.eprintln("prompt $np tokens, prefill ${ms(t1 - t0)} ms, decode ${generated.len()} tokens in ${ms(t2 - t1)} ms, ${per_sec(steps, t2 - t1)} tok/s")
+}
+
+/// Parses `generate` flags, in any order after MODEL.
+priv fn generate_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
+    let usage = "usage: blood_cpp generate MODEL (--file PROMPT | --prompt TEXT) -n N [--chat] [--system TEXT] [--chat-template $CHAT_TEMPLATE_NAMES] [--no-think] $SAMPLE_USAGE [--ignore-eos] [--json]\n  Greedy unless --chat or a sampling flag is given; then llama.cpp's defaults apply (temp 0.8, top-k 40, top-p 0.95, min-p 0.05).\n  --no-think makes Qwen3 answer without thinking first.\n  --top-k 0 keeps the whole vocabulary and costs about 13 ms per token."
+    if args.len() < 2 { fail GpuError { message: usage } }
+    let ga = GenArgs {
+        model: args[1].clone(), file: "", prompt: "", have_prompt: false, n: 0, ignore_eos: false, json: false,
+        chat: false, system: "", have_system: false, template: "", no_think: false, sp: SampleParams.greedy(),
+    }
+    let sf = SampleFlags.new()
+    let have_n = false
+    let have_template = false
+    let i: u64 = 2
+    while i < args.len() {
+        let f = args[i].clone()
+        if f == "--ignore-eos" { ga.ignore_eos = true } else if f == "--json" { ga.json = true } else if f == "--chat" { ga.chat = true } else if f == "--no-think" { ga.no_think = true } else if i + 1 < args.len() {
+            let v = args[i + 1].clone()
+            if f == "--file" {
+                ga.file = v
+            } else if f == "--prompt" {
+                ga.prompt = v
+                ga.have_prompt = true
+            } else if f == "--system" {
+                ga.system = v
+                ga.have_system = true
+            } else if f == "--chat-template" {
+                ga.template = v
+                have_template = true
+            } else if f == "-n" {
+                ga.n = std.num.parse_u32(v) catch { _ => fail GpuError { message: "-n wants a number, got $v" } }
+                have_n = true
+            } else if !sf.take(f, v)? {
+                fail GpuError { message: usage }
+            }
+            i += 1
+        } else { fail GpuError { message: usage } }
+        i += 1
+    }
+    if (ga.file == "") == !ga.have_prompt || !have_n { fail GpuError { message: usage } }
+    if (ga.have_system || have_template || ga.no_think) && !ga.chat { fail GpuError { message: "--system, --chat-template, and --no-think need --chat" } }
+    ga.sp = sf.params(ga.chat)?
+    generate(ga)?
+}
+
+priv fn read_file(file: str) -> str needs { std.sys.Fs } fails { GpuError } {
+    try { std.sys.Fs.read_text(file)? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "cannot read $file" },
+        std.Malformed { .. } => fail GpuError { message: "$file is not UTF-8" },
+    }
+}
+
+/// Exit code after Ctrl-C: 128 plus the number of SIGINT, as shells report it.
+priv const EXIT_INTERRUPTED: u8 = 130
+
+/// Runs the agents of `suffix_file` on the shared text of `prefix_file` (M5). Returns the exit code.
+priv fn agents(model: str, prefix_file: str, suffix_file: str, n: u32, ignore_eos: bool, json: bool, demo: bool, sp: SampleParams) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.sys.Signals } fails { GpuError } {
+    let g = Gpu.open()?
+    let m = Model.open(g, model)?
+    let tok = Tokenizer.from_head(m.head)?
+    tok.check_model(m.config.n_vocab)?
+    let prefix = tok.encode(read_file(prefix_file)?, tok.add_bos)
+    let texts = parse_suffixes_json(read_file(suffix_file)?)?
+    let sufs: Vec<Vec<u32>> = []
+    for t in texts { sufs.push(tok.encode(t, false)) }
+    if demo {
+        return if run_demo(g, m, tok, prefix, sufs, n, ignore_eos, sp)? { 0 } else { EXIT_INTERRUPTED }
+    }
+    let lens: Vec<u32> = [sufs[a].len().to_u32() for a in 0u64..sufs.len()]
+    let ag = Agents.open(g, m, prefix, sufs, n, ignore_eos)?
+    ag.set_eog(tok.eog)?
+    ag.set_sampling(sp)
+    ag.run()?
+    let decode_ns: u64 = 0
+    for x in ag.step_ns { decode_ns += x }
+    if json {
+        let ts: str = "["
+        for a in 0u64..ag.generated.len() {
+            if a > 0 { ts.push(", ") }
+            ts.push(json_ids(ag.generated[a]))
+        }
+        ts.push("]")
+        out("{\"prefix_len\": ${ag.prefix_len}, \"suffix_lens\": ${json_ids(lens)}, \"tokens\": $ts, \"prefill_ms\": ${ms(ag.prefill_ns)}, \"decode_ms\": ${ms(decode_ns)}, \"steps\": ${ag.steps}, \"step_ms\": ${ms(median_ns(ag.step_ns))}, \"step_gpu_ms\": ${ms(median_ns(ag.step_gpu_ns))}}\n")?
+    } else {
+        for a in 0u64..ag.generated.len() {
+            let dec = Utf8Decoder.new()
+            let text = dec.push(tok.decode(ag.generated[a]))
+            out("--- agent $a ---\n$text${dec.finish()}\n")?
+        }
+    }
+    0
+}
+
+/// Parses `MODEL --prefix FILE --suffixes FILE -n N [SAMPLING] [--ignore-eos] [--json] [--demo]`, flags in any order.
+/// Agent `a` samples with seed `seed + a`.
+priv fn agents_cmd(args: [str]) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.sys.Signals } fails { GpuError } {
+    let usage = "usage: blood_cpp agents MODEL --prefix FILE --suffixes FILE -n N $SAMPLE_USAGE [--ignore-eos] [--json] [--demo]"
+    if args.len() < 2 { fail GpuError { message: usage } }
+    let prefix: str = ""
+    let suffixes: str = ""
+    let n: u32 = 0
+    let have_n = false
+    let ignore_eos = false
+    let json = false
+    let demo = false
+    let sf = SampleFlags.new()
+    let i: u64 = 2
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--ignore-eos" { ignore_eos = true } else if a == "--json" { json = true } else if a == "--demo" { demo = true } else if i + 1 < args.len() {
+            let v = args[i + 1].clone()
+            if a == "--prefix" { prefix = v } else if a == "--suffixes" { suffixes = v } else if a == "-n" {
+                n = std.num.parse_u32(v) catch { _ => fail GpuError { message: "-n wants a number, got $v" } }
+                have_n = true
+            } else if !sf.take(a, v)? {
+                fail GpuError { message: usage }
+            }
+            i += 1
+        } else { fail GpuError { message: usage } }
+        i += 1
+    }
+    if prefix == "" || suffixes == "" || !have_n { fail GpuError { message: usage } }
+    if demo && json { fail GpuError { message: "--demo and --json cannot be used together" } }
+    let sp = sf.params(false)?
+    agents(args[1].clone(), prefix, suffixes, n, ignore_eos, json, demo, sp)?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Tty, std.sys.Signals } {
+    let args = std.os.args()
+    let command = if args.len() > 0 { args[0].clone() } else { "help" }
+    provide { GpuSys } {
+        try {
+            match command {
+                "selfcheck" => selfcheck()?
+                "info" => {
+                    if args.len() < 2 { fail GpuError { message: "usage: blood_cpp info MODEL" } }
+                    info(args[1].clone())?
+                }
+                "tokenize" => {
+                    if args.len() < 3 { fail GpuError { message: "usage: blood_cpp tokenize MODEL FILE" } }
+                    tokenize(args[1].clone(), args[2].clone())?
+                }
+                "generate" => generate_cmd(args)?
+                "lfm3" => lfm3_cmd(args)?
+                "d1" => d1_cmd(args)?
+                "lfm3-agents" => lfm3_agents_cmd(args)?
+                "agents" => return agents_cmd(args)?
+                _ => fail GpuError { message: "usage: blood_cpp selfcheck | info MODEL | tokenize MODEL FILE | generate MODEL (--file PROMPT | --prompt TEXT) -n N [--chat] [--system TEXT] [--chat-template NAME] [--no-think] [SAMPLING] [--ignore-eos] [--json] | lfm3 MODEL ... | d1 MODEL --request FILE | agents MODEL --prefix FILE --suffixes FILE -n N [SAMPLING] [--ignore-eos] [--json] [--demo]" }
+            }
+            0u8
+        } catch {
+            GpuError { message } => {
+                std.sys.Stdio.eprintln("error: $message")
+                1u8
+            }
+        }
+    }
+}

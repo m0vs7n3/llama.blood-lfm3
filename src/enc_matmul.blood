@@ -1,0 +1,90 @@
+/// Encoders for the quantized matrix kernels.
+namespace bcpp
+
+/// Output columns per threadgroup. Matches `MM_OUT` in `matmul_dec.metal`.
+priv const MM_OUT: u32 = 16
+
+/// The kernels split `n_in` evenly over threads, in runs of this many weights.
+priv const MM_IN: u32 = 256
+
+@derive(Copy)
+pub struct MatmulPipes { priv q4_0: Pipe, priv q4_1: Pipe, priv q6_k: Pipe, priv q4_k: Pipe, priv q8_0: Pipe, priv f16: Pipe, priv bf16: Pipe, priv rows: u32, priv ffn_gu: Option<Pipe>, priv q4_k_h: Option<Pipe>, priv q6_k_h: Option<Pipe> }
+
+pub fn MatmulPipes.open(g: Gpu, s: Shape) -> MatmulPipes needs { GpuSys } fails { GpuError } {
+    let r = s.rows
+    let ffn_gu: Option<Pipe> = if r == 1 {
+        try { .Some(g.pipeline("lfm3_ffn_gu_q4_K_r1", s.consts())?) } catch { GpuError { .. } => .None }
+    } else { .None }
+    let q4_k_h: Option<Pipe> = if r == 1 {
+        try { .Some(g.pipeline("mul_mm_dec_q4_K_r1h", s.consts())?) } catch { GpuError { .. } => .None }
+    } else { .None }
+    let q6_k_h: Option<Pipe> = if r == 1 {
+        try { .Some(g.pipeline("mul_mm_dec_q6_K_r1h", s.consts())?) } catch { GpuError { .. } => .None }
+    } else { .None }
+    MatmulPipes {
+        q4_0: g.pipeline("mul_mm_dec_q4_0_r$r", s.consts())?,
+        q4_1: g.pipeline("mul_mm_dec_q4_1_r$r", s.consts())?,
+        q6_k: g.pipeline("mul_mm_dec_q6_K_r$r", s.consts())?,
+        q4_k: g.pipeline("mul_mm_dec_q4_K_r$r", s.consts())?,
+        q8_0: g.pipeline("mul_mm_dec_q8_0_r$r", s.consts())?,
+        f16: g.pipeline("mul_mm_dec_f16_r$r", s.consts())?,
+        bf16: g.pipeline("mul_mm_dec_bf16_r$r", s.consts())?,
+        rows: r,
+        ffn_gu: ffn_gu,
+        q4_k_h: q4_k_h, q6_k_h: q6_k_h,
+    }
+}
+
+/// One dispatch for two same-shape q4_K r1 matmuls sharing x (ffn_gate + ffn_up).
+/// Returns false when the pair does not qualify (caller falls back to two dispatches).
+pub fn MatmulPipes.enc_ffn_gu(p: MatmulPipes, e: Enc, w: Buf, t0: TensorRef, t1: TensorRef, x: At, y0: Buf, y1: Buf) -> bool needs { GpuSys } fails { GpuError } {
+    if p.rows != 1 { return false }
+    if p.ffn_gu is .None { return false }
+    if t0.ggml_type != 12 || t1.ggml_type != 12 { return false }
+    if t0.n_in != t1.n_in || t0.n_out != t1.n_out || t0.row_bytes != t1.row_bytes { return false }
+    if t0.n_out % 16u32 != 0u32 { return false }
+    if t0.off > 0xFFFFFFFFu64 || t1.off > 0xFFFFFFFFu64 { return false }
+    let pipe = match p.ffn_gu { .Some(pp) => pp, .None => return false }
+    let gx0 = t0.n_out / 16u32
+    e.pipe(pipe)?
+    e.buf(0, w, 0)?
+    e.buf(1, x.buf, x.off)?
+    e.buf(2, y0, 0)?
+    e.buf(4, y1, 0)?
+    e.params(3, [t0.n_in, t0.n_out, t0.row_bytes, t0.off.to_u32(), t1.off.to_u32(), gx0])?
+    e.dispatch([2u32 * gx0, 1u32, 1u32], [128u32, 1u32, 1u32])?
+    true
+}
+
+pub fn MatmulPipes.enc(p: MatmulPipes, e: Enc, w: Buf, t: TensorRef, x: At, y: At, n_rows: u32) needs { GpuSys } fails { GpuError } {
+    let pipe = match t.ggml_type {
+        2 => p.q4_0
+        3 => p.q4_1
+        14 => p.q6_k
+        12 => p.q4_k
+        8 => p.q8_0
+        1 => p.f16
+        30 => p.bf16
+        _ => fail GpuError { message: "unsupported weight type ${t.ggml_type}" }
+    }
+    if n_rows != p.rows { fail GpuError { message: "matmul built for ${p.rows} rows, got $n_rows" } }
+    let out_tile = if n_rows == 16 { 32u32 } else { MM_OUT }
+    if t.n_in % MM_IN != 0 || t.n_out % out_tile != 0 {
+        fail GpuError { message: "unsupported weight shape ${t.n_in}x${t.n_out}" }
+    }
+    // Grid-starved n_out (<= 2048, i.e. <= 128 WGs at 4 rows/warp) uses the static
+    // 2-rows/warp kernel variant: same math, half the registers, twice the warps.
+    let use_h = n_rows == 1 && t.n_out <= 2048u32 && (t.ggml_type == 12 || t.ggml_type == 14)
+    let hpipe: Option<Pipe> = if t.ggml_type == 12 { p.q4_k_h } else { p.q6_k_h }
+    let chosen = if use_h { match hpipe { .Some(hp) => hp, .None => pipe } } else { pipe }
+    let real_h = use_h && hpipe is .Some(_)
+    // Threads and grid dimensions match `matmul_dec.metal` (r16 uses 32 output cols/TG, S=8 -> 256 threads).
+    let threads = if n_rows == 1 { 128u32 } else if n_rows == 16 || (t.ggml_type != 2 && t.ggml_type != 3) { 256u32 } else { 512u32 }
+    let gx = if real_h { t.n_out / 8u32 } else { t.n_out / out_tile }
+    e.pipe(chosen)?
+    e.buf(0, w, t.off)?
+    e.buf(1, x.buf, x.off)?
+    e.buf(2, y.buf, y.off)?
+    e.params(3, [t.n_in, t.n_out, n_rows, t.row_bytes])?
+    e.dispatch([gx, 1u32, 1u32], [threads, 1u32, 1u32])?
+}

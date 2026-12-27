@@ -1,0 +1,104 @@
+#version 450
+layout(push_constant, std430) uniform PC { uint c[5]; uint p[10]; uint o[8]; } pc;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set=0, binding=0) readonly buffer B0 { float x[]; } b0;
+layout(std430, set=0, binding=1) readonly buffer B1 { uint w[]; } b1;
+layout(std430, set=0, binding=2) readonly buffer B2 { uint w[]; } b2;
+layout(std430, set=0, binding=3) writeonly buffer B3 { float x[]; } b3;
+shared float red[256];
+
+uint ld32_b1(uint off) { uint q = off >> 2; uint sh = (off & 3u) * 8u; uint v = b1.w[q] >> sh; if (sh != 0u) v |= b1.w[q + 1u] << (32u - sh); return v; }
+uint ld16_b1(uint off) { uint q = off >> 2; uint sh = (off & 3u) * 8u; uint v = b1.w[q] >> sh; if (sh != 0u) v |= b1.w[q + 1u] << (32u - sh); return v & 0xFFFFu; }
+uint ld8_b1(uint off) { return ld16_b1(off) & 0xFFu; }
+float f16_b1(uint off) { return unpackHalf2x16(ld16_b1(off))[0]; }
+uint ld32_b2(uint off) { uint q = off >> 2; uint sh = (off & 3u) * 8u; uint v = b2.w[q] >> sh; if (sh != 0u) v |= b2.w[q + 1u] << (32u - sh); return v; }
+int s8i(uint x) { int v = int(x & 255u); return v >= 128 ? v - 256 : v; }
+vec4 codes4(uint c) { return vec4(float(c & 255u), float((c >> 8) & 255u), float((c >> 16) & 255u), float((c >> 24) & 255u)); }
+
+void dec_q4_0(uint row, uint k, uint part, out vec4 v0, out vec4 v1) {
+  uint b = row + (k / 32u) * 18u;
+  uint q = b + 2u + 8u * (part & 1u); uint sh = 4u * (part / 2u);
+  float d = f16_b1(b);
+  uint c0 = (ld32_b1(q) >> sh) & 0x0F0F0F0Fu; uint c1 = (ld32_b1(q + 4u) >> sh) & 0x0F0F0F0Fu;
+  v0 = (codes4(c0) - vec4(8.0)) * d; v1 = (codes4(c1) - vec4(8.0)) * d;
+}
+void dec_q4_1(uint row, uint k, uint part, out vec4 v0, out vec4 v1) {
+  uint b = row + (k / 32u) * 20u;
+  uint q = b + 4u + 8u * (part & 1u); uint sh = 4u * (part / 2u);
+  float d = f16_b1(b), m = f16_b1(b + 2u);
+  uint c0 = (ld32_b1(q) >> sh) & 0x0F0F0F0Fu; uint c1 = (ld32_b1(q + 4u) >> sh) & 0x0F0F0F0Fu;
+  v0 = codes4(c0) * d + m; v1 = codes4(c1) * d + m;
+}
+void dec_q4_K(uint row, uint k, uint part, out vec4 v0, out vec4 v1) {
+  uint b = row + (k / 256u) * 144u; uint sc = b + 4u;
+  uint j = (k % 256u) / 32u; uint sh = 4u * (j & 1u);
+  uint ls = j < 4u ? (ld8_b1(sc + j) & 63u) : ((ld8_b1(sc + j + 4u) & 15u) | ((ld8_b1(sc + j - 4u) >> 6u) << 4u));
+  uint lm = j < 4u ? (ld8_b1(sc + j + 4u) & 63u) : ((ld8_b1(sc + j + 4u) >> 4u) | ((ld8_b1(sc + j) >> 6u) << 4u));
+  float d = f16_b1(b) * float(ls), m = f16_b1(b + 2u) * float(lm);
+  uint q = b + 16u + 32u * (j / 2u) + 8u * part;
+  uint c0 = (ld32_b1(q) >> sh) & 0x0F0F0F0Fu; uint c1 = (ld32_b1(q + 4u) >> sh) & 0x0F0F0F0Fu;
+  v0 = codes4(c0) * d - m; v1 = codes4(c1) * d - m;
+}
+void dec_q6_K(uint row, uint k, uint part, out vec4 v0, out vec4 v1) {
+  uint b = row + (k / 256u) * 210u; uint hh = (k % 256u) / 128u; uint ss = (k % 128u) / 32u;
+  uint lshift = 4u * (ss / 2u), hshift = 2u * ss;
+  uint lo = b + 64u * hh + 32u * (ss & 1u) + 8u * part; uint hi = b + 128u + 32u * hh + 8u * part;
+  float d = f16_b1(b + 208u) * float(s8i(ld8_b1(b + 192u + 8u * hh + 2u * ss + part / 2u)));
+  uint c0 = (ld32_b1(lo) >> lshift) & 0x0F0F0F0Fu; uint c0h = (ld32_b1(hi) >> hshift) & 0x03030303u;
+  uint c1 = (ld32_b1(lo + 4u) >> lshift) & 0x0F0F0F0Fu; uint c1h = (ld32_b1(hi + 4u) >> hshift) & 0x03030303u;
+  v0 = (codes4(c0 | (c0h << 4u)) - vec4(32.0)) * d;
+  v1 = (codes4(c1 | (c1h << 4u)) - vec4(32.0)) * d;
+}
+void dec_q8_0(uint row, uint k, uint part, out vec4 v0, out vec4 v1) {
+  uint b = row + (k / 32u) * 34u; float d = f16_b1(b);
+  uint q0 = ld32_b1(b + 2u + 8u * part), q1 = ld32_b1(b + 6u + 8u * part);
+  v0 = vec4(float(s8i(q0)), float(s8i(q0 >> 8u)), float(s8i(q0 >> 16u)), float(s8i(q0 >> 24u))) * d;
+  v1 = vec4(float(s8i(q1)), float(s8i(q1 >> 8u)), float(s8i(q1 >> 16u)), float(s8i(q1 >> 24u))) * d;
+}
+void dec_f16(uint row, uint k, uint part, out vec4 v0, out vec4 v1) {
+  uint p = row + 2u * (k + 8u * part);
+  v0 = vec4(f16_b1(p), f16_b1(p + 2u), f16_b1(p + 4u), f16_b1(p + 6u));
+  v1 = vec4(f16_b1(p + 8u), f16_b1(p + 10u), f16_b1(p + 12u), f16_b1(p + 14u));
+}
+float bf16_b1(uint off) { return uintBitsToFloat(ld16_b1(off) << 16u); }
+void dec_bf16(uint row, uint k, uint part, out vec4 v0, out vec4 v1) {
+  uint p = row + 2u * (k + 8u * part);
+  v0 = vec4(bf16_b1(p), bf16_b1(p + 2u), bf16_b1(p + 4u), bf16_b1(p + 6u));
+  v1 = vec4(bf16_b1(p + 8u), bf16_b1(p + 10u), bf16_b1(p + 12u), bf16_b1(p + 14u));
+}
+void dec_any(uint qt, uint row, uint k, uint part, out vec4 v0, out vec4 v1) {
+  if (qt == 14u) dec_q6_K(row, k, part, v0, v1);
+  else if (qt == 12u) dec_q4_K(row, k, part, v0, v1);
+  else if (qt == 8u) dec_q8_0(row, k, part, v0, v1);
+  else if (qt == 2u) dec_q4_0(row, k, part, v0, v1);
+  else if (qt == 3u) dec_q4_1(row, k, part, v0, v1);
+  else if (qt == 1u) dec_f16(row, k, part, v0, v1);
+  else dec_bf16(row, k, part, v0, v1);
+}
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint n_in = pc.p[0], row_bytes = pc.p[1], n_pairs = pc.p[2], qt = pc.p[3], pair_base = pc.p[4];
+  uint local = gl_WorkGroupID.x;
+  if (local >= n_pairs) return;
+  uint pair = pair_base + local;
+  uint slot = ld32_b2(pc.o[2] + pair * 8u);
+  uint tok = ld32_b2(pc.o[2] + pair * 8u + 4u);
+  uint part = tid & 3u;
+  uint k0 = (tid >> 2u) * 32u;
+  float sum = 0.0;
+  if (k0 < n_in) {
+    vec4 v0, v1;
+    dec_any(qt, pc.o[1] + tok * row_bytes, k0, part, v0, v1);
+    uint xp = (pc.o[0] >> 2) + slot * n_in + k0 + 8u * part;
+    vec4 x0 = vec4(b0.x[xp], b0.x[xp + 1u], b0.x[xp + 2u], b0.x[xp + 3u]);
+    vec4 x1 = vec4(b0.x[xp + 4u], b0.x[xp + 5u], b0.x[xp + 6u], b0.x[xp + 7u]);
+    sum = dot(v0, x0) + dot(v1, x1);
+  }
+  red[tid] = sum;
+  barrier();
+  for (uint s = 128u; s > 0u; s >>= 1u) {
+    if (tid < s) red[tid] += red[tid + s];
+    barrier();
+  }
+  if (tid == 0u) b3.x[(pc.o[3] >> 2) + pair] = red[0];
+}

@@ -1,0 +1,230 @@
+/// What both APIs share on the way in: the parsed request, field checks, and the prompt.
+/// Everything here reads JSON from the client, so nothing may index or do unchecked arithmetic on it.
+namespace llama_blood_server
+
+/// A request the server refuses, with a message for the client.
+pub struct Refused {
+    pub status: u16
+    pub message: str
+}
+
+/// Which generation backend loaded the model.
+@derive(Copy, Eq)
+pub enum Backend {
+    /// Llama and Qwen through bcpp.Model and bcpp.Graph.
+    Generic
+    /// LFM3 and LFM3-Cyber through bcpp.Lfm3Model and bcpp.Lfm3Graph.
+    Lfm3
+}
+
+/// The loaded model as the request parsers need it.
+pub struct Host {
+    pub tok: bcpp.Tokenizer
+    pub style: bcpp.ChatStyle
+    pub model: str
+    pub no_think: bool
+    /// Most tokens a prompt may have.
+    pub ctx: u32
+    /// Longest token in bytes, to refuse a hopeless prompt before it is tokenized.
+    pub widest: u64
+    pub backend: Backend = Backend.Generic
+}
+
+/// A checked generation request.
+pub struct Ask {
+    pub prompt: Vec<u32>
+    /// 0 means as many as fit.
+    pub max_tokens: u32
+    pub sp: bcpp.SampleParams
+    pub stops: Vec<str>
+    pub stream: bool
+    /// OpenAI `stream_options.include_usage`.
+    pub usage: bool
+    pub tools: ToolStyle
+    pub names: Vec<str>
+    /// False when thinking is disabled: LFM3 prefills an empty thinking block and parses no
+    /// prefilled open marker.
+    pub enable_thinking: bool = true
+}
+
+/// A longer run without a space costs too much time in BPE.
+priv const MAX_RUN: u64 = 65_536
+priv const MAX_STOPS: u64 = 16
+
+pub fn bad(message: str) -> Refused { Refused { status: 400, message: message.clone() } }
+
+/// Parses a request body, which must be a JSON object.
+pub fn parse_body(body: [u8]) -> std.json.Value fails { Refused } {
+    let v = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail bad("the body is not valid JSON") }
+    if !v.is_object() { fail bad("the body must be a JSON object") }
+    v
+}
+
+/// The field `key`, with JSON null counted as absent.
+pub fn field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    if x.is_null() { return .None }
+    .Some(x.to_owned())
+}
+
+pub fn need_str(v: std.json.Value, key: str) -> str fails { Refused } {
+    let .Some(x) = v.get_view(key) else { fail bad("$key is missing") }
+    let .Some(s) = x.as_str() else { fail bad("$key must be a string") }
+    s
+}
+
+pub fn opt_bool(v: std.json.Value, key: str) -> bool fails { Refused } {
+    let .Some(x) = field(v, key) else { return false }
+    let .Some(b) = x.as_bool() else { fail bad("$key must be true or false") }
+    b
+}
+
+/// A whole number from 1 to 2^32 - 1, or 0 when the field is absent.
+pub fn opt_count(v: std.json.Value, key: str) -> u32 fails { Refused } {
+    let .Some(x) = field(v, key) else { return 0 }
+    let n = x.as_u64() ?? 0
+    if n == 0 || n > 4_294_967_295 { fail bad("$key must be a whole number of 1 or more") }
+    n.to_u32()
+}
+
+priv fn opt_num(v: std.json.Value, key: str, dflt: f32, lo: f64, hi: f64) -> f32 fails { Refused } {
+    let .Some(x) = field(v, key) else { return dflt }
+    let .Some(n) = x.as_f64() else { fail bad("$key must be a number") }
+    // The comparison is written so that NaN fails it.
+    if !(n >= lo && n <= hi) { fail bad("$key must be from $lo to $hi") }
+    n.to_f32()
+}
+
+/// The sampling defaults for a model family. LFM3 uses its published chat defaults (T=0.1,
+/// top-k 50, repeat 1.1); other models keep llama.cpp's defaults.
+pub fn sampling_defaults(h: Host) -> bcpp.SampleParams {
+    if h.backend == Backend.Lfm3 { return bcpp.lfm3_chat_params() }
+    bcpp.SampleParams {
+        temperature: 0.8f32, top_k: 40, top_p: 0.95f32, min_p: 0.05f32,
+        repeat_penalty: 1.0f32, repeat_last_n: 64, seed: 0,
+    }
+}
+
+/// Sampling fields, with `dflt`'s values for absent ones. `clock` seeds a request without a seed.
+pub fn sampling(v: std.json.Value, clock: u64, dflt: bcpp.SampleParams) -> bcpp.SampleParams fails { Refused } {
+    let top_k: u32 = dflt.top_k
+    if field(v, "top_k") is .Some(x) {
+        let .Some(k) = x.as_u64() else { fail bad("top_k must be a whole number of 0 or more") }
+        top_k = std.num.min(k, 4_294_967_295u64).to_u32()
+    }
+    let seed = clock
+    if field(v, "seed") is .Some(x) {
+        // Like llama.cpp, a negative seed means a random one.
+        if x.as_u64() is .Some(s) { seed = s } else if x.as_i64() is .None { fail bad("seed must be a whole number") }
+    }
+    bcpp.SampleParams {
+        temperature: opt_num(v, "temperature", dflt.temperature, 0.0, 100.0)?,
+        top_k: top_k,
+        top_p: opt_num(v, "top_p", dflt.top_p, 0.0, 1.0)?,
+        min_p: opt_num(v, "min_p", dflt.min_p, 0.0, 1.0)?,
+        repeat_penalty: opt_num(v, "repeat_penalty", dflt.repeat_penalty, 0.01, 100.0)?,
+        repeat_last_n: dflt.repeat_last_n,
+        seed: seed,
+    }
+}
+
+/// Stop strings: a string or a list of strings.
+pub fn stop_list(v: std.json.Value, key: str) -> Vec<str> fails { Refused } {
+    let out: Vec<str> = []
+    let .Some(x) = field(v, key) else { return out }
+    if x.as_str() is .Some(s) {
+        if !s.is_empty() { out.push(s) }
+        return out
+    }
+    if !x.is_array() || x.len() > MAX_STOPS { fail bad("$key must be a string or a list of up to $MAX_STOPS strings") }
+    for i in 0u64..x.len() {
+        let .Some(e) = x.at_view(i) else { break }
+        let .Some(s) = e.as_str() else { fail bad("$key must hold only strings") }
+        if !s.is_empty() { out.push(s) }
+    }
+    out
+}
+
+/// The text of a `content` value: a string, null, or a list of text parts.
+pub fn text_of(content: std.json.Value) -> str fails { Refused } {
+    if content.is_null() { return "" }
+    if content.as_str() is .Some(s) { return s }
+    if !content.is_array() { fail bad("content must be a string or a list of parts") }
+    let out: str = ""
+    for i in 0u64..content.len() {
+        let .Some(p) = content.at_view(i) else { break }
+        let kind = need_str(p, "type")?
+        if kind != "text" { fail bad("content of type $kind is not supported, only text") }
+        if i > 0 { out.push("\n") }
+        out.push(need_str(p, "text")?)
+    }
+    out
+}
+
+/// Text of an earlier assistant turn. Qwen3's template drops the thinking part of old turns.
+/// LFM3 keeps the text as written; its template strips old thinking itself.
+pub fn old_reply(h: Host, text: str) -> str {
+    if h.backend == Backend.Lfm3 { return text.clone() }
+    if h.style != bcpp.ChatStyle.ChatMl { return text.clone() }
+    let i = std.text.rfind(text, "</think>") ?? std.u64.MAX
+    if i == std.u64.MAX { return text.clone() }
+    text[i + 8..text.len()].trim_start()
+}
+
+/// The tool style of the loaded model, `Off` when there are no tools.
+pub fn tool_style(style: bcpp.ChatStyle, n_tools: u64) -> ToolStyle {
+    if n_tools == 0 { return ToolStyle.Off }
+    if style == bcpp.ChatStyle.Llama3 { ToolStyle.Bare } else { ToolStyle.Tagged }
+}
+
+/// The longest run of bytes without a space, or of only spaces.
+priv fn longest_run(s: str) -> u64 {
+    let best: u64 = 0
+    let n: u64 = 0
+    let was = false
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        let sp = c == ' ' || c == '\n' || c == '\r' || c == '\t'
+        n = if i > 0 && sp == was { n + 1 } else { 1 }
+        was = sp
+        if n > best { best = n }
+    }
+    best
+}
+
+/// Prompt tokens for a conversation. `tools` are OpenAI-style tool objects.
+pub fn build_prompt(h: Host, msgs: [bcpp.ChatMsg], tools: [std.json.Value], no_think: bool) -> Vec<u32> fails { Refused } {
+    if msgs.len() == 0 { fail bad("messages must not be empty") }
+    let indent: u64 = if h.style == bcpp.ChatStyle.Llama3 { 4 } else { 0 }
+    let texts: Vec<str> = [json_text(t, indent) for t in tools]
+    let bytes: u64 = 0
+    let run: u64 = 0
+    for m in msgs {
+        bytes += m.text.len()
+        run = std.num.max(run, longest_run(m.text))
+        for c in m.calls {
+            bytes += c.args.len()
+            run = std.num.max(run, longest_run(c.args))
+        }
+    }
+    for t in texts {
+        bytes += t.len()
+        run = std.num.max(run, longest_run(t))
+    }
+    let least = bytes / h.widest
+    if least > h.ctx.to_u64() { fail bad("the prompt has at least $least tokens, more than the context size of ${h.ctx}") }
+    if run > MAX_RUN { fail bad("the prompt has $run bytes in a row without a space, more than the limit of $MAX_RUN") }
+    if h.backend == Backend.Lfm3 {
+        let ids = bcpp.lfm3_chat_encode(h.tok, msgs, texts, !no_think, false) catch { bcpp.GpuError { message } => fail bad(message) }
+        if ids.len() > h.ctx.to_u64() { fail bad("the prompt has ${ids.len()} tokens, more than the context size of ${h.ctx}") }
+        return ids
+    }
+    let ids = bcpp.chat_encode_tools(h.tok, h.style, msgs, texts) catch { bcpp.GpuError { message } => fail bad(message) }
+    if no_think && h.style == bcpp.ChatStyle.ChatMl {
+        bcpp.chat_no_think(h.tok, h.style, mut ids) catch { bcpp.GpuError { message } => fail bad(message) }
+    }
+    if ids.len() > h.ctx.to_u64() { fail bad("the prompt has ${ids.len()} tokens, more than the context size of ${h.ctx}") }
+    ids
+}
+
+pub fn quote(s: str) -> str { std.json.encode<str>(s) }

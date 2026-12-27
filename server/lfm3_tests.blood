@@ -1,0 +1,135 @@
+namespace llama_blood_server
+
+test "LFM3 sampling defaults apply and request fields override them" {
+    provide { std.sys.Host } {
+        let d = bcpp.lfm3_chat_params()
+        let p = sampling(parse_body(std.bytes.of_str("{\"seed\":42}"))?, 99, d)?
+        assert p.temperature == 0.1f32 && p.top_k == 50 && p.top_p == 0.95f32 && p.min_p == 0.0f32
+        assert p.repeat_penalty == 1.1f32 && p.repeat_last_n == 64 && p.seed == 42
+        // No seed means the request clock seeds it.
+        let p2 = sampling(parse_body(std.bytes.of_str("{}"))?, 99, d)?
+        assert p2.seed == 99
+        // Explicit request fields pass through unchanged.
+        let q = sampling(parse_body(std.bytes.of_str("{\"temperature\":0,\"top_k\":0,\"top_p\":0.95,\"min_p\":0.05,\"repeat_penalty\":1.0}"))?, 7, d)?
+        assert q.temperature == 0.0f32 && q.top_k == 0 && q.top_p == 0.95f32 && q.min_p == 0.05f32
+        assert q.repeat_penalty == 1.0f32 && q.seed == 7 && q.is_plain_greedy()
+        // Other model families keep llama.cpp's defaults.
+        let g = sampling(parse_body(std.bytes.of_str("{}"))?, 5, bcpp.SampleParams {
+            temperature: 0.8f32, top_k: 40, top_p: 0.95f32, min_p: 0.05f32,
+            repeat_penalty: 1.0f32, repeat_last_n: 64, seed: 0,
+        })?
+        assert g.temperature == 0.8f32 && g.top_k == 40 && g.min_p == 0.05f32 && g.seed == 5
+    }
+}
+
+test "LFM3 stop strings pick the earliest match and ignore empty strings" {
+    if lfm3_stop_hit("a bb c", ["c", "bb", ""]) is .Some(hit) {
+        assert hit.0 == "bb" && hit.1 == 2
+    } else {
+        assert false
+    }
+    assert lfm3_stop_hit("abc", ["END", ""]) is .None
+    assert lfm3_stop_hit("a E", ["END"]) is .None
+}
+
+priv fn ev_text(evs: [Ev]) -> str {
+    let out: str = ""
+    for ev in evs { match ev { .Text(s) => out.push(s), .Call { .. } => {}, .Think(_) => {} } }
+    out
+}
+
+priv fn ev_think(evs: [Ev]) -> str {
+    let out: str = ""
+    for ev in evs { match ev { .Think(s) => out.push(s), .Text(_) => {}, .Call { .. } => {} } }
+    out
+}
+
+test "LFM3 streaming hides thinking until the close marker and handles partial markers" {
+    let st = Lfm3Stream.new(true)
+    let a = st.push("reasoning </thi")
+    assert ev_text(a).is_empty()
+    let b = st.push("nk>Hello")
+    assert ev_text(b) == "Hello"
+    let c = st.push(" world")
+    assert ev_text(c) == " world"
+    assert ev_text(st.finish()).is_empty()
+    // No close marker: all thinking, no visible content.
+    let t = Lfm3Stream.new(true)
+    assert ev_text(t.push("only thinking ")).is_empty()
+    assert ev_text(t.finish()).is_empty()
+    // Thinking disabled: content flows immediately.
+    let d = Lfm3Stream.new(false)
+    assert ev_text(d.push("Hi")) == "Hi"
+    assert ev_text(d.finish()).is_empty()
+}
+
+test "LFM3 streaming surfaces thinking as its own events" {
+    let st = Lfm3Stream.new(true)
+    assert ev_think(st.push("reasoning </thi")) == "reasoning "
+    assert ev_think(st.push("nk>Hello")) == ""
+    assert ev_text(st.finish()).is_empty()
+    // Unterminated thinking is flushed at finish, matching the non-streaming parser.
+    let t = Lfm3Stream.new(true)
+    let all: str = ""
+    all.push(ev_think(t.push("only thinking ")))
+    all.push(ev_think(t.finish()))
+    assert all == "only thinking "
+}
+
+test "LFM3 streaming parses tool blocks and holds partial tags out of content" {
+    let st = Lfm3Stream.new(false)
+    let evs = st.push("Before <tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call> After")
+    let text: str = ""
+    let calls: Vec<str> = []
+    for ev in evs {
+        match ev {
+            .Text(s) => text.push(s),
+            .Call { name, args } => calls.push("$name $args"),
+            .Think(_) => {}
+        }
+    }
+    assert text == "Before\n\nAfter"
+    assert calls.len() == 1 && calls[0].starts_with("get_weather ") && calls[0].contains("Paris")
+    assert ev_text(st.finish()).is_empty()
+
+    // A tag split across chunks is buffered, never emitted as raw XML.
+    let p = Lfm3Stream.new(false)
+    let a = p.push("Hi <tool_ca")
+    assert ev_text(a) == "Hi"
+    let b = p.push("ll>\n<function=f>\n</function>\n</tool_call>")
+    let saw_call = false
+    for ev in b { match ev { .Call { name, .. } => { if name == "f" { saw_call = true } }, .Text(_) => {}, .Think(_) => {} } }
+    assert saw_call && ev_text(b).is_empty()
+    assert ev_text(p.finish()).is_empty()
+}
+
+test "LFM3 streaming holds partial stop strings out of visible content" {
+    let f = Filter.new(["STOP"], ToolStyle.Off, [])
+    let st = Lfm3Stream.new(false)
+    let out: str = ""
+    for p in ["Hi ST", "OP more"] {
+        let evs = f.push(p)
+        for ev in evs {
+            match ev {
+                .Text(s) => {
+                    let sevs = st.push(s)
+                    out.push(ev_text(sevs))
+                }
+                .Call { .. } => {}
+                .Think(_) => {}
+            }
+        }
+    }
+    out.push(ev_text(st.finish()))
+    assert out == "Hi"
+    assert f.hit is .Some("STOP")
+}
+
+test "LFM3 streaming drops a trailing im_end marker" {
+    let st = Lfm3Stream.new(false)
+    let a = st.push("Hi<|im_")
+    assert ev_text(a) == "Hi"
+    let b = st.push("end|>")
+    assert ev_text(b).is_empty()
+    assert ev_text(st.finish()).is_empty()
+}

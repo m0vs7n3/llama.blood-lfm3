@@ -1,0 +1,126 @@
+/// OpenAI `/v1/chat/completions`: JSON in, chunks or one object out.
+namespace llama_blood_server
+
+/// Checks a request body and builds its prompt.
+pub fn openai_ask(h: Host, v: std.json.Value, clock: u64) -> Ask fails { Refused } {
+    let tools: Vec<std.json.Value> = []
+    let names: Vec<str> = []
+    let off = if field(v, "tool_choice") is .Some(c) { c.as_str() is .Some("none") } else { false }
+    if field(v, "tools") is .Some(list) {
+        if !list.is_array() { fail bad("tools must be a list") }
+        for i in 0u64..list.len() {
+            let .Some(t) = list.at_view(i) else { break }
+            let .Some(f) = field(t, "function") else { fail bad("tools must hold function tools") }
+            let name = need_str(f, "name")?
+            if off { continue }
+            names.push(name)
+            tools.push(t.to_owned())
+        }
+    }
+    let .Some(list) = field(v, "messages") else { fail bad("messages is missing") }
+    if !list.is_array() { fail bad("messages must be a list") }
+    let msgs: Vec<bcpp.ChatMsg> = []
+    for i in 0u64..list.len() {
+        let .Some(m) = list.at_view(i) else { break }
+        msgs.push(openai_message(h, m)?)
+    }
+    if opt_count(v, "n")? > 1 { fail bad("n above 1 is not supported") }
+    let max = opt_count(v, "max_completion_tokens")?
+    if max == 0 { max = opt_count(v, "max_tokens")? }
+    let usage = false
+    if field(v, "stream_options") is .Some(o) { usage = opt_bool(o, "include_usage")? }
+    let quick = h.no_think
+    if field(v, "chat_template_kwargs") is .Some(k) {
+        if field(k, "enable_thinking") is .Some(_) { quick = !opt_bool(k, "enable_thinking")? }
+    }
+    Ask {
+        prompt: build_prompt(h, msgs, tools, quick)?,
+        max_tokens: max,
+        sp: sampling(v, clock, sampling_defaults(h))?,
+        stops: stop_list(v, "stop")?,
+        stream: opt_bool(v, "stream")?,
+        usage: usage,
+        tools: tool_style(h.style, tools.len()),
+        names: names,
+        enable_thinking: !quick,
+    }
+}
+
+priv fn openai_message(h: Host, m: std.json.Value) -> bcpp.ChatMsg fails { Refused } {
+    let role = need_str(m, "role")?
+    let text: str = ""
+    if field(m, "content") is .Some(c) { text = text_of(c)? }
+    match role {
+        "system" | "developer" => bcpp.ChatMsg { role: bcpp.ChatRole.System, text: text }
+        "user" => bcpp.ChatMsg { role: bcpp.ChatRole.User, text: text }
+        "tool" => bcpp.ChatMsg { role: bcpp.ChatRole.Tool, text: text }
+        "assistant" => {
+            let calls: Vec<bcpp.ChatCall> = []
+            if field(m, "tool_calls") is .Some(list) {
+                if !list.is_array() { fail bad("tool_calls must be a list") }
+                for i in 0u64..list.len() {
+                    let .Some(t) = list.at_view(i) else { break }
+                    let .Some(f) = field(t, "function") else { fail bad("tool_calls must hold function calls") }
+                    let raw = need_str(f, "arguments")?
+                    let args = std.json.Value.parse(if raw.trim().is_empty() { "{}" } else { raw }) catch {
+                        std.json.Bad { .. } => fail bad("tool call arguments must be JSON text")
+                    }
+                    calls.push(bcpp.ChatCall { name: need_str(f, "name")?, args: json_text(args, 0) })
+                }
+            }
+            bcpp.ChatMsg { role: bcpp.ChatRole.Assistant, text: old_reply(h, text), calls: calls }
+        }
+        _ => fail bad("unknown message role $role")
+    }
+}
+
+priv fn openai_chunk(mut r: Reply, choices: str, usage: str) {
+    r.out.push_str("data: {\"id\":\"chatcmpl-${r.tag}\",\"object\":\"chat.completion.chunk\",\"created\":${r.created},\"model\":${quote(r.model)},\"choices\":[$choices]$usage}\n\n")
+}
+
+priv fn openai_delta(mut r: Reply, delta: str) {
+    openai_chunk(mut r, "{\"index\":0,\"delta\":$delta,\"finish_reason\":null}", "")
+}
+
+priv fn openai_begin(mut r: Reply) { openai_delta(mut r, "{\"role\":\"assistant\",\"content\":\"\"}") }
+
+priv fn openai_text(mut r: Reply, s: str) { openai_delta(mut r, "{\"content\":${quote(s)}}") }
+
+priv fn openai_think(mut r: Reply, s: str) { openai_delta(mut r, "{\"reasoning_content\":${quote(s)}}") }
+
+priv fn openai_call_json(c: Call) -> str {
+    "\"id\":\"${c.id}\",\"type\":\"function\",\"function\":{\"name\":${quote(c.name)},\"arguments\":${quote(c.args)}}"
+}
+
+priv fn openai_call(mut r: Reply, c: Call) {
+    let n = r.n_calls
+    openai_delta(mut r, "{\"tool_calls\":[{\"index\":$n,${openai_call_json(c)}}]}")
+}
+
+priv fn openai_end(mut r: Reply, why: Finish) {
+    let reason: str = match why {
+        .Stop | .StopString(_) => if r.n_calls > 0 { "tool_calls" } else { "stop" }
+        .Length => "length"
+        .Error(message) => {
+            let e = error_json(Api.OpenAi, 500, message)
+            r.out.push_str(if r.stream { "data: $e\n\ndata: [DONE]\n\n" } else { e })
+            return
+        }
+    }
+    let usage = "{\"prompt_tokens\":${r.prompt_tokens},\"completion_tokens\":${r.made},\"total_tokens\":${r.prompt_tokens + r.made}}"
+    if r.stream {
+        openai_chunk(mut r, "{\"index\":0,\"delta\":{},\"finish_reason\":\"$reason\"}", "")
+        if r.usage { openai_chunk(mut r, "", ",\"usage\":$usage") }
+        r.out.push_str("data: [DONE]\n\n")
+        return
+    }
+    let calls: str = ""
+    for i in 0u64..r.calls.len() {
+        calls.push(if i == 0 { ",\"tool_calls\":[" } else { "," })
+        calls.push("{${openai_call_json(r.calls[i])}}")
+    }
+    if !calls.is_empty() { calls.push("]") }
+    let content: str = if r.text.is_empty() && r.n_calls > 0 { "null" } else { quote(r.text) }
+    let think_field: str = if r.thinking.is_empty() { "" } else { ",\"reasoning_content\":${quote(r.thinking)}" }
+    r.out.push_str("{\"id\":\"chatcmpl-${r.tag}\",\"object\":\"chat.completion\",\"created\":${r.created},\"model\":${quote(r.model)},\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":$content$think_field$calls},\"logprobs\":null,\"finish_reason\":\"$reason\"}],\"usage\":$usage}")
+}

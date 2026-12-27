@@ -1,0 +1,397 @@
+/// The prompt cache on the SSD: K and V of full 256-token blocks of the shared prefix, one file per
+/// block. A block's key is a chain over the model and every token up to its end, so equal prefixes
+/// share files and a change in the middle starts a new branch.
+///
+///     model_id = blake3("LBKV model", blake3(whole model file), file length, KV_VERSION)
+///     key[0]   = blake3(model_id, tokens[0..256])
+///     key[i]   = blake3(key[i-1], tokens[256*i .. 256*(i+1)])
+///     file     = DIR/<first 2 hex digits>/<64 hex digits>.kv
+///
+/// A file is a 128-byte header, then the block as `Graph.export_block` lays it out. Header: magic
+/// `LBKV0001`, then as u32: version, layers, KV heads, head size, tokens per block, data type (1 =
+/// f16); then the block's own key (32 bytes), blake3 of those first 64 bytes and the data (32
+/// bytes), and 32 zero bytes. The digest covers the key, so a valid file under another key's
+/// name is refused. Cached values can reveal the prompt, so the directories are 0700, files 0600.
+namespace llama_blood_server
+
+pub const KV_BLOCK: u32 = 256
+/// Change it when the file format or what K and V mean changes: every old file stops matching.
+pub const KV_VERSION: u32 = 1
+pub const KV_HEADER: u64 = 128
+/// Disk space a save must leave free.
+pub const KV_RESERVE: u64 = 10_000_000_000
+priv const KV_F16: u32 = 1
+priv const MODE_DIR: u32 = 448
+priv const MODE_FILE: u32 = 384
+
+/// The shape of one block, from the model.
+@derive(Copy, Eq)
+pub struct KvShape {
+    pub layers: u32
+    pub kv_heads: u32
+    pub head_dim: u32
+}
+
+/// Bytes of K and V in one block: the same as `Graph.kv_bytes(KV_BLOCK)`.
+pub fn KvShape.payload(s: KvShape) -> u64 {
+    KV_BLOCK.to_u64() * s.layers.to_u64() * 2 * s.kv_heads.to_u64() * s.head_dim.to_u64() * 2
+}
+
+pub fn KvShape.file_len(s: KvShape) -> u64 { KV_HEADER + s.payload() }
+
+/// What a load found.
+pub enum KvLoad {
+    Hit,
+    Miss,
+    /// The file was wrong, and it is gone now.
+    Bad(str),
+    /// The file looked right, but copying it failed. It stays.
+    Fault(str),
+}
+
+priv struct KvFile {
+    path: str
+    len: u64
+    /// Larger is more recent: the modification time in ns, or later.
+    used: i64
+}
+
+pub struct KvStore {
+    /// Empty when the cache is off.
+    pub dir: str
+    /// Most bytes of files to keep.
+    pub limit: u64
+    /// Free disk space a save must leave.
+    pub reserve: u64
+    pub model_id: [u8; 32]
+    pub shape: KvShape
+    priv g: Option<bcpp.Gpu>
+    /// One block on the GPU, for saves.
+    priv staging: Option<bcpp.Buf>
+    /// One block on the host: the data a save writes or a load checks.
+    priv scratch: Vec<u8>
+    priv files: Vec<KvFile>
+    priv total: u64
+    priv newest: i64
+}
+
+pub fn KvStore.off() -> KvStore {
+    KvStore {
+        dir: "", limit: 0, reserve: 0, model_id: [0u8; 32], shape: KvShape { layers: 0, kv_heads: 0, head_dim: 0 },
+        g: .None, staging: .None, scratch: [], files: [], total: 0, newest: 0,
+    }
+}
+
+pub fn KvStore.on(st: KvStore) -> bool { !st.dir.is_empty() }
+
+/// Ties the cache to one exact model file and this engine's cache version.
+pub fn kv_model_id(file_digest: [u8; 32], file_len: u64, version: u32) -> [u8; 32] {
+    let b: Vec<u8> = std.bytes.of_str("LBKV model")
+    for x in file_digest { b.push(x) }
+    b.push_u64_le(file_len)
+    b.push_u32_le(version)
+    std.hash.blake3(b)
+}
+
+/// blake3 of `len` bytes from the already-mapped model buffer `buf`, streamed in 16 MiB chunks.
+/// Hashing the mapped buffer avoids a pathname-reopen race against the loaded weights.
+pub fn buf_digest(buf: bcpp.Buf, len: u64) -> [u8; 32] needs { bcpp.GpuSys } fails { bcpp.GpuError } {
+    let h = std.hash.Blake3.new()
+    let chunk_max: u64 = 16_777_216
+    let chunk: Vec<u8> = Vec.filled(std.num.min(len, chunk_max), 0u8)
+    let off: u64 = 0
+    while off < len {
+        let take = std.num.min(chunk_max, len - off)
+        if take == chunk.len() {
+            buf.read(off, mut chunk)?
+            h.update(chunk)
+        } else {
+            let tail: Vec<u8> = Vec.filled(take, 0u8)
+            buf.read(off, mut tail)?
+            h.update(tail)
+        }
+        off += take
+    }
+    h.finish()
+}
+
+/// The key after `prev` for `tokens`.
+pub fn kv_key(prev: [u8; 32], tokens: [u32]) -> [u8; 32] {
+    let b: Vec<u8> = []
+    for x in prev { b.push(x) }
+    for t in tokens { b.push_u32_le(t) }
+    std.hash.blake3(b)
+}
+
+/// The key of every full block of `tokens`.
+pub fn kv_chain(model_id: [u8; 32], tokens: [u32]) -> Vec<[u8; 32]> {
+    let out: Vec<[u8; 32]> = []
+    let prev = model_id
+    let n = KV_BLOCK.to_u64()
+    for b in 0u64..(tokens.len() / n) {
+        prev = kv_key(prev, tokens[b * n..(b + 1) * n])
+        out.push(prev)
+    }
+    out
+}
+
+/// The first 64 header bytes of the block under `key`. The digest covers them.
+pub fn kv_head(s: KvShape, key: [u8; 32], version: u32) -> Vec<u8> {
+    let b: Vec<u8> = std.bytes.of_str("LBKV0001")
+    for x in [version, s.layers, s.kv_heads, s.head_dim, KV_BLOCK, KV_F16] { b.push_u32_le(x) }
+    for x in key { b.push(x) }
+    b
+}
+
+pub fn kv_digest(head: [u8], payload: [u8]) -> [u8; 32] {
+    let h = std.hash.Blake3.new()
+    h.update(head[0..64])
+    h.update(payload)
+    h.finish()
+}
+
+/// The whole header of a block file.
+pub fn kv_header(s: KvShape, key: [u8; 32], version: u32, payload: [u8]) -> Vec<u8> {
+    let b = kv_head(s, key, version)
+    let d = kv_digest(b, payload)
+    for x in d { b.push(x) }
+    for _i in 0u64..32u64 { b.push(0u8) }
+    b
+}
+
+priv fn same(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+/// Why `header` is not the header `want` (the first 64 bytes `kv_head` gives) asks for, or `.None`.
+pub fn kv_check_head(want: [u8], header: [u8]) -> Option<str> {
+    if header.len() != KV_HEADER { return .Some("short header") }
+    if !same(header[0..8], want[0..8]) { return .Some("wrong magic") }
+    if !same(header[8..12], want[8..12]) { return .Some("wrong version") }
+    if !same(header[12..32], want[12..32]) { return .Some("wrong shape") }
+    if !same(header[32..64], want[32..64]) { return .Some("wrong key") }
+    for i in 96u64..128u64 { if header[i] != 0 { return .Some("bad padding") } }
+    .None
+}
+
+/// Why `payload` does not belong to `header`, or `.None`.
+pub fn kv_check_data(header: [u8], payload: [u8]) -> Option<str> {
+    let d = kv_digest(header, payload)
+    if !same(d, header[64..96]) { return .Some("bad digest") }
+    .None
+}
+
+/// Free space would stay at `reserve` or more after writing `need` bytes.
+pub fn kv_room(free: u64, need: u64, reserve: u64) -> bool { free >= need && free - need >= reserve }
+
+priv fn hex2(k: [u8; 32]) -> str { std.text.to_hex([k[0]]) }
+
+pub fn KvStore.path_of(st: KvStore, key: [u8; 32]) -> str {
+    let full: Vec<u8> = []
+    for x in key { full.push(x) }
+    "${st.dir}/${hex2(key)}/${std.text.to_hex(full)}.kv"
+}
+
+priv fn is_lower_hex(s: str) -> bool {
+    let bs = std.bytes.of_str(s)
+    for b in bs {
+        let digit = b >= 48u8 && b <= 57u8
+        let hex = b >= 97u8 && b <= 102u8
+        if !digit && !hex { return false }
+    }
+    true
+}
+
+priv fn is_cache_file(shard: str, name: str) -> bool {
+    if shard.len() != 2 || !is_lower_hex(shard) { return false }
+    if name.len() != 67 || !name.ends_with(".kv") { return false }
+    let stem = name[0..64]
+    is_lower_hex(stem) && stem[0..2] == shard
+}
+
+/// Opens the cache in `dir`, making it 0700 when it is new, and indexes its files.
+pub fn KvStore.open(g: bcpp.Gpu, dir: str, limit: u64, reserve: u64, model_id: [u8; 32], shape: KvShape) -> KvStore needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError, std.sys.IoError } {
+    if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, MODE_DIR)? }
+    let st = KvStore {
+        dir: dir.clone(), limit: limit, reserve: reserve, model_id: model_id, shape: shape,
+        g: .Some(g), staging: .Some(g.buffer(shape.payload())?), scratch: Vec.filled(shape.payload(), 0u8),
+        files: [], total: 0, newest: 0,
+    }
+    for sub in std.sys.Fs.list(dir)? {
+        if sub.kind != std.sys.FileKind.Dir || sub.name.len() != 2 || !is_lower_hex(sub.name) { continue }
+        let sd = "$dir/${sub.name}"
+        for f in std.sys.Fs.list(sd)? {
+            if f.kind != std.sys.FileKind.File || !is_cache_file(sub.name, f.name) { continue }
+            let p = "$sd/${f.name}"
+            let info = std.sys.Fs.stat(p)?
+            st.files.push(KvFile { path: p, len: info.len, used: info.modified.ns })
+            st.total += info.len
+            st.newest = std.num.max(st.newest, info.modified.ns)
+        }
+    }
+    st
+}
+
+pub fn KvStore.file_count(st: KvStore) -> u64 { st.files.len() }
+pub fn KvStore.bytes(st: KvStore) -> u64 { st.total }
+
+priv fn KvStore.index_of(st: KvStore, path: str) -> Option<u64> {
+    for i in 0u64..st.files.len() { if st.files[i].path == path { return .Some(i) } }
+    .None
+}
+
+priv fn KvStore.forget(mut st: KvStore, path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) ?? ()
+    if st.index_of(path) is .Some(i) {
+        st.total -= st.files[i].len
+        let _ = try st.files.remove(i)
+    }
+}
+
+/// Marks `path` as just used: its modification time on disk, and its place in memory.
+priv fn KvStore.touch(mut st: KvStore, path: str) needs { std.sys.Fs } {
+    std.sys.Fs.set_times(path, std.sys.FileTime.Now, std.sys.FileTime.Now) ?? ()
+    let on_disk = try { std.sys.Fs.stat(path)?.modified.ns } catch { std.sys.IoError { .. } => 0i64 }
+    st.newest = std.num.max(on_disk, st.newest + 1)
+    if st.index_of(path) is .Some(i) { st.files[i].used = st.newest }
+}
+
+/// Deletes the least recently used files until `need` more bytes fit in the limit.
+priv fn KvStore.evict_for(mut st: KvStore, need: u64) needs { std.sys.Fs } {
+    while st.total + need > st.limit && !st.files.is_empty() {
+        let old: u64 = 0
+        for i in 1u64..st.files.len() { if st.files[i].used < st.files[old].used { old = i } }
+        let p = st.files[old].path.clone()
+        st.forget(p)
+    }
+}
+
+/// Reads the entire block file through one file descriptor (avoiding mmap SIGBUS on concurrent
+/// truncation), verifies exact length, header, and digest, and writes the verified payload into `staging`.
+priv fn KvStore.read_checked(st: KvStore, path: str, want: [u8], staging: bcpp.Buf) -> Option<str> needs { bcpp.GpuSys, std.sys.Fs } fails { std.sys.IoError, bcpp.GpuError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer { std.sys.Fs.close(move fd) ?? () }
+    let want_len = st.shape.file_len()
+    if std.sys.Fs.stat_fd(fd)?.len != want_len { return .Some("wrong length") }
+    let raw = std.bytes.Bytes.with_capacity(want_len)
+    let got: u64 = 0
+    while got < want_len {
+        let n = std.sys.Fs.read_at(fd, got, want_len - got, mut raw)?
+        if n == 0 { return .Some("wrong length") }
+        got += n
+    }
+    let extra = std.bytes.Bytes.with_capacity(1)
+    if std.sys.Fs.read_at(fd, want_len, 1, mut extra)? != 0 { return .Some("wrong length") }
+    let header = raw.view_range(0, KV_HEADER)
+    if kv_check_head(want, header) is .Some(why) { return .Some(why) }
+    let payload = raw.view_range(KV_HEADER, want_len)
+    if kv_check_data(header, payload) is .Some(why) { return .Some(why) }
+    staging.write(0, payload)?
+    .None
+}
+
+/// Loads block `block`, with key `key`, into the shared cache at `block * KV_BLOCK`, which must be
+/// its end. A file that fails any check is deleted.
+pub fn KvStore.load(mut st: KvStore, mut gr: bcpp.Graph, block: u64, key: [u8; 32]) -> KvLoad needs { bcpp.GpuSys, std.sys.Fs } {
+    let .Some(staging) = st.staging else { return KvLoad.Miss }
+    let path = st.path_of(key)
+    let _info = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return KvLoad.Miss }
+    let want = kv_head(st.shape, key, KV_VERSION)
+    let fault = ""
+    let verdict = try {
+        st.read_checked(path, want, staging)?
+    } catch {
+        std.sys.IoError { kind, .. } => .Some("read error: $kind"),
+        bcpp.GpuError { message } => { fault = message; .None },
+    }
+    if !fault.is_empty() { return KvLoad.Fault(fault) }
+    if verdict is .Some(why) {
+        st.forget(path)
+        return KvLoad.Bad(why)
+    }
+    let at = (block * KV_BLOCK.to_u64()).to_u32()
+    let copied = try {
+        gr.import_block(at, KV_BLOCK, staging, 0)?
+        ""
+    } catch {
+        bcpp.GpuError { message } => message
+    }
+    if !copied.is_empty() { return KvLoad.Fault(copied) }
+    st.touch(path)
+    KvLoad.Hit
+}
+
+/// What a save did.
+pub enum KvSave {
+    Saved,
+    /// The file was there already.
+    Had,
+    /// The disk is too full, or one block is more than the limit.
+    NoRoom,
+    Failed(str),
+}
+
+/// Writes the AtomicFile at `path`: the header and the data in `st.scratch`, mode 0600.
+priv fn KvStore.write_file(st: KvStore, path: str, header: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.AtomicFile.create(path, MODE_FILE)?
+    let err: Option<std.sys.IoError> = try {
+        f.write_all(header)?
+        f.write_all(st.scratch)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    match err {
+        .Some(e) => {
+            f.abort()
+            fail e
+        }
+        .None => f.commit()?
+    }
+}
+
+/// Saves shared tokens `block * KV_BLOCK ..` under `key`, unless the file is there or the disk is
+/// too full. Old files make room first.
+pub fn KvStore.save(mut st: KvStore, gr: bcpp.Graph, block: u64, key: [u8; 32]) -> KvSave needs { bcpp.GpuSys, std.sys.Fs } {
+    let .Some(staging) = st.staging else { return KvSave.NoRoom }
+    let path = st.path_of(key)
+    if std.sys.Fs.exists(path) ?? false {
+        st.touch(path)
+        return KvSave.Had
+    }
+    let need = st.shape.file_len()
+    if need > st.limit { return KvSave.NoRoom }
+    let free = bcpp.disk_free(st.dir) ?? 0
+    if !kv_room(free, need, st.reserve) { return KvSave.NoRoom }
+    st.evict_for(need)
+    let sub = "${st.dir}/${hex2(key)}"
+    let why = try {
+        if !std.sys.Fs.exists(sub)? { std.sys.Fs.create_dir_mode(sub, MODE_DIR)? }
+        ""
+    } catch {
+        std.sys.IoError { kind, path } => "cannot make $path: $kind"
+    }
+    if !why.is_empty() { return KvSave.Failed(why) }
+    let copied = try {
+        gr.export_block((block * KV_BLOCK.to_u64()).to_u32(), KV_BLOCK, staging)?
+        staging.read(0, mut st.scratch)?
+        ""
+    } catch {
+        bcpp.GpuError { message } => message
+    }
+    if !copied.is_empty() { return KvSave.Failed(copied) }
+    let header = kv_header(st.shape, key, KV_VERSION, st.scratch)
+    let wrote = try {
+        st.write_file(path, header)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path } => "cannot write $path: $kind"
+    }
+    if !wrote.is_empty() { return KvSave.Failed(wrote) }
+    st.total += need
+    st.newest += 1
+    st.files.push(KvFile { path: path, len: need, used: st.newest })
+    KvSave.Saved
+}

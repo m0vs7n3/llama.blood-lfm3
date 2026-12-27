@@ -1,0 +1,79 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+layout(push_constant, std430) uniform PC { uint c[5]; uint p[10]; uint o[8]; } pc;
+layout(local_size_x = 1024, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set=0, binding=0) buffer B0 { uint w[]; } b0;
+layout(std430, set=0, binding=1) buffer B1 { uint w[]; } b1;
+
+uint ld32_b0(uint off) { uint q = off >> 2; uint sh = (off & 3u) * 8u; uint v = b0.w[q] >> sh; if (sh != 0u) v |= b0.w[q + 1u] << (32u - sh); return v; }
+uint ld16_b0(uint off) { return ld32_b0(off) & 0xFFFFu; }
+uint ld8_b0(uint off) { return ld32_b0(off) & 0xFFu; }
+float ldf_b0(uint off) { return uintBitsToFloat(ld32_b0(off)); }
+void st32_b0(uint off, uint v) {
+  uint q = off >> 2; uint sh = (off & 3u) * 8u;
+  if (sh == 0u) { b0.w[q] = v; }
+  else {
+    uint lo = b0.w[q] & ((1u << sh) - 1u);
+    b0.w[q] = lo | (v << sh);
+    b0.w[q + 1u] = (b0.w[q + 1u] & ~((1u << sh) - 1u)) | (v >> (32u - sh));
+  }
+}
+void st16_b0(uint off, uint v) {
+  uint q = off >> 2; uint sh = (off & 3u) * 8u;
+  uint mask = 0xFFFFu << sh;
+  b0.w[q] = (b0.w[q] & ~mask) | ((v & 0xFFFFu) << sh);
+}
+void stf_b0(uint off, float v) { st32_b0(off, floatBitsToUint(v)); }
+
+
+uint ld32_b1(uint off) { uint q = off >> 2; uint sh = (off & 3u) * 8u; uint v = b1.w[q] >> sh; if (sh != 0u) v |= b1.w[q + 1u] << (32u - sh); return v; }
+uint ld16_b1(uint off) { return ld32_b1(off) & 0xFFFFu; }
+uint ld8_b1(uint off) { return ld32_b1(off) & 0xFFu; }
+float ldf_b1(uint off) { return uintBitsToFloat(ld32_b1(off)); }
+void st32_b1(uint off, uint v) {
+  uint q = off >> 2; uint sh = (off & 3u) * 8u;
+  if (sh == 0u) { b1.w[q] = v; }
+  else {
+    uint lo = b1.w[q] & ((1u << sh) - 1u);
+    b1.w[q] = lo | (v << sh);
+    b1.w[q + 1u] = (b1.w[q + 1u] & ~((1u << sh) - 1u)) | (v >> (32u - sh));
+  }
+}
+void st16_b1(uint off, uint v) {
+  uint q = off >> 2; uint sh = (off & 3u) * 8u;
+  uint mask = 0xFFFFu << sh;
+  b1.w[q] = (b1.w[q] & ~mask) | ((v & 0xFFFFu) << sh);
+}
+void stf_b1(uint off, float v) { st32_b1(off, floatBitsToUint(v)); }
+shared float sv[1024];
+shared uint su[1024];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint row = gl_WorkGroupID.x;
+  uint n = pc.p[0], nrows = pc.p[1];
+  if (row >= nrows) return;
+  uint n4 = n / 4u;
+  float best = uintBitsToFloat(0xFF7FFFFFu);
+  uint bi = 0xFFFFFFFFu;
+  for (uint i = tid; i < n4; i += 1024u) {
+    uint off = pc.o[0] + (row * n + i * 4u) * 4u;
+    vec4 v = vec4(ldf_b0(off), ldf_b0(off+4u), ldf_b0(off+8u), ldf_b0(off+12u));
+    for (uint k = 0u; k < 4u; k++) {
+      uint idx = 4u * i + k;
+      float vv = k == 0u ? v.x : (k == 1u ? v.y : (k == 2u ? v.z : v.w));
+      if (vv > best || (vv == best && idx < bi)) { best = vv; bi = idx; }
+    }
+  }
+  sv[tid] = best; su[tid] = bi;
+  barrier();
+  for (uint s = 512u; s > 0u; s >>= 1) {
+    if (tid < s) {
+      float ov = sv[tid + s]; uint oi = su[tid + s];
+      if (ov > sv[tid] || (ov == sv[tid] && oi < su[tid])) { sv[tid] = ov; su[tid] = oi; }
+    }
+    barrier();
+  }
+  if (tid == 0u) st32_b1(pc.o[1] + row * 4u, su[0]);
+}

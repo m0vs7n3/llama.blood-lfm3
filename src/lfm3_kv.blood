@@ -1,0 +1,231 @@
+/// BLAKE3-addressed SSD checkpoint cache for LFM3 hybrid state (conv history, SWA rings, global KV).
+/// Files live under DIR/<first two hex>/<64 hex>.kv with 0700 directories and 0600 files:
+///
+///   model_id = blake3("LFMC model", blake3(model file), file_len, version)
+///   key      = chained blake3 over model_id and the prefix token ids in 256-token blocks
+///   file     = 128-byte header ("LBLC0001", version, payload_len, key, digest) + checkpoint bytes
+///
+/// The digest covers the header prefix, key, and payload, so a truncated, swapped, or
+/// corrupted file is refused and deleted instead of being restored.
+namespace bcpp
+
+pub const LFM3_KV_VERSION: u32 = 1
+pub const LFM3_KV_MAGIC: str = "LBLC0001"
+pub const LFM3_KV_HEADER: u64 = 128
+pub const LFM3_KV_BLOCK: u32 = 256
+priv const LFM3_KV_MODE_DIR: u32 = 448
+priv const LFM3_KV_MODE_FILE: u32 = 384
+
+pub struct Lfm3CacheLoad {
+    pub hit: bool
+    pub payload: Vec<u8>
+    pub why: str
+}
+
+pub fn lfm3_buf_digest(buf: Buf, len: u64) -> [u8; 32] needs { GpuSys } fails { GpuError } {
+    let h = std.hash.Blake3.new()
+    let chunk_max: u64 = 16_777_216
+    let chunk: Vec<u8> = Vec.filled(std.num.min(len, chunk_max), 0u8)
+    let off: u64 = 0
+    while off < len {
+        let take = std.num.min(chunk_max, len - off)
+        if take == chunk.len() {
+            buf.read(off, mut chunk)?
+            h.update(chunk)
+        } else {
+            let tail: Vec<u8> = Vec.filled(take, 0u8)
+            buf.read(off, mut tail)?
+            h.update(tail)
+        }
+        off += take
+    }
+    h.finish()
+}
+
+pub fn lfm3_model_id(file_digest: [u8; 32], file_len: u64) -> [u8; 32] {
+    let b: Vec<u8> = std.bytes.of_str("LFMC model")
+    for x in file_digest { b.push(x) }
+    b.push_u64_le(file_len)
+    b.push_u32_le(LFM3_KV_VERSION)
+    std.hash.blake3(b)
+}
+
+pub fn lfm3_prefix_key(model_id: [u8; 32], tokens: [u32]) -> [u8; 32] {
+    let prev = model_id
+    let i: u64 = 0
+    while i < tokens.len() {
+        let end = std.num.min(i + LFM3_KV_BLOCK.to_u64(), tokens.len())
+        let b: Vec<u8> = []
+        for x in prev { b.push(x) }
+        for k in i..end { b.push_u32_le(tokens[k]) }
+        prev = std.hash.blake3(b)
+        i = end
+    }
+    prev
+}
+
+priv fn ckv_path(dir: str, key: [u8; 32]) -> str {
+    let full: Vec<u8> = []
+    for x in key { full.push(x) }
+    let hex = std.text.to_hex(full)
+    let shard = hex[0..2].clone()
+    "$dir/$shard/$hex.kv"
+}
+
+priv fn ckv_head(key: [u8; 32], payload_len: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for ch in std.bytes.of_str(LFM3_KV_MAGIC) { b.push(ch) }
+    b.push_u32_le(LFM3_KV_VERSION)
+    b.push_u32_le(0u32)
+    b.push_u64_le(payload_len)
+    for x in key { b.push(x) }
+    // 56 bytes: magic 8 + version 4 + reserved 4 + payload_len 8 + key 32 = 56
+    b
+}
+
+priv fn ckv_digest(head: [u8], payload: [u8]) -> [u8; 32] {
+    let h = std.hash.Blake3.new()
+    h.update(head)
+    h.update(payload)
+    h.finish()
+}
+
+pub fn lfm3_cache_header(key: [u8; 32], payload_len: u64, payload: [u8]) -> Vec<u8> {
+    let head = ckv_head(key, payload_len)
+    let d = ckv_digest(head.view_of(), payload)
+    let out: Vec<u8> = []
+    for x in head { out.push(x) }
+    for x in d { out.push(x) }
+    while out.len() < LFM3_KV_HEADER { out.push(0u8) }
+    out
+}
+
+/// Saves `payload` under `key`; returns "saved", "had", "noroom" or "failed: ...".
+/// Oldest files are evicted when the directory limit would be exceeded.
+pub fn lfm3_cache_save(dir: str, limit: u64, reserve: u64, key: [u8; 32], payload: [u8]) -> str needs { GpuSys, std.sys.Fs } {
+    if dir.is_empty() { return "off" }
+    let path = ckv_path(dir, key)
+    if std.sys.Fs.exists(path) ?? false { return "had" }
+    let need = LFM3_KV_HEADER + payload.len()
+    if need > limit { return "noroom" }
+    let mk = try {
+        if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, LFM3_KV_MODE_DIR)? }
+        ""
+    } catch { std.sys.IoError { kind, .. } => "cannot make cache dir: $kind" }
+    if !mk.is_empty() { return "failed: $mk" }
+    // Evict least recently used files until the limit has room.
+    let total: u64 = 0
+    let paths: Vec<str> = []
+    let sizes: Vec<u64> = []
+    let used: Vec<i64> = []
+    for sub in std.sys.Fs.list(dir) ?? [] {
+        if sub.kind != std.sys.FileKind.Dir || sub.name.len() != 2 { continue }
+        let sd = "$dir/${sub.name}"
+        for f in std.sys.Fs.list(sd) ?? [] {
+            if f.kind != std.sys.FileKind.File || !f.name.ends_with(".kv") { continue }
+            let fp = "$sd/${f.name}"
+            let st = try { std.sys.Fs.stat(fp)? } catch { std.sys.IoError { .. } => continue }
+            paths.push(fp)
+            sizes.push(st.len)
+            used.push(st.modified.ns)
+            total += st.len
+        }
+    }
+    while total + need > limit && !paths.is_empty() {
+        let old: u64 = 0
+        for i in 1u64..paths.len() { if used[i] < used[old] { old = i } }
+        let fp = paths[old].clone()
+        std.sys.Fs.remove(fp) ?? ()
+        total -= sizes[old]
+        let _ = try paths.remove(old)
+        let _ = try sizes.remove(old)
+        let _ = try used.remove(old)
+        total += 0
+        if total == std.u64.MAX { break }
+    }
+    let free = disk_free(dir) ?? 0
+    if free < need || (free >= need && free - need < reserve) { return "noroom" }
+    let header = lfm3_cache_header(key, payload.len(), payload)
+    let sub = "$dir/${std.text.to_hex([key[0]]).clone()}"
+    let made = try {
+        if !std.sys.Fs.exists(sub)? { std.sys.Fs.create_dir_mode(sub, LFM3_KV_MODE_DIR)? }
+        ""
+    } catch { std.sys.IoError { kind, .. } => "cannot make shard dir: $kind" }
+    if !made.is_empty() { return "failed: $made" }
+    let f = std.sys.AtomicFile.create(path, LFM3_KV_MODE_FILE) catch { std.sys.IoError { kind, .. } => return "failed: cannot create cache file: $kind" }
+    let werr: Option<std.sys.IoError> = try {
+        f.write_all(header)?
+        f.write_all(payload)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if werr is .Some(e) {
+        f.abort()
+        return "failed: cannot write cache file: ${e.kind}"
+    }
+    let cerr = try { f.commit()?; "" } catch { std.sys.IoError { kind, .. } => "cannot commit cache file: $kind" }
+    if !cerr.is_empty() { return "failed: $cerr" }
+    "saved"
+}
+
+priv fn ckv_read_file(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch { std.sys.IoError { .. } => return [] }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let len = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { .. } => return [] }
+    let n_bytes = len.len
+    let b = std.bytes.Bytes.with_capacity(n_bytes)
+    let got: u64 = 0
+    while got < n_bytes {
+        let n = std.sys.Fs.read_at(fd, got, n_bytes - got, mut b) catch { std.sys.IoError { .. } => return [] }
+        if n == 0 { break }
+        got += n
+    }
+    if got != n_bytes { return [] }
+    b.into_vec()
+}
+
+/// Removes the cache file stored under `key`, if any (e.g. an older checkpoint format).
+pub fn lfm3_cache_invalidate(dir: str, key: [u8; 32]) needs { std.sys.Fs } {
+    if dir.is_empty() { return }
+    std.sys.Fs.remove(ckv_path(dir, key)) ?? ()
+}
+
+/// Loads and verifies the checkpoint under `key`; a bad file is removed.
+pub fn lfm3_cache_load(dir: str, key: [u8; 32]) -> Lfm3CacheLoad needs { std.sys.Fs } {
+    if dir.is_empty() { return Lfm3CacheLoad { hit: false, payload: [], why: "off" } }
+    let path = ckv_path(dir, key)
+    if !(std.sys.Fs.exists(path) ?? false) { return Lfm3CacheLoad { hit: false, payload: [], why: "miss" } }
+    let raw = ckv_read_file(path)
+    if raw.len() < LFM3_KV_HEADER {
+        std.sys.Fs.remove(path) ?? ()
+        return Lfm3CacheLoad { hit: false, payload: [], why: "bad: short file" }
+    }
+    let magic = std.text.from_utf8_slice(raw[0..8]) catch { std.Malformed { .. } => "" }
+    let version = std.bytes.load_u32_le(raw.view_of(), 8)
+    let plen = std.bytes.load_u64_le(raw.view_of(), 16)
+    if magic != LFM3_KV_MAGIC || version != LFM3_KV_VERSION {
+        std.sys.Fs.remove(path) ?? ()
+        return Lfm3CacheLoad { hit: false, payload: [], why: "bad: header" }
+    }
+    if LFM3_KV_HEADER + plen != raw.len() {
+        std.sys.Fs.remove(path) ?? ()
+        return Lfm3CacheLoad { hit: false, payload: [], why: "bad: length" }
+    }
+    let same_key = true
+    for i in 0u64..32u64 { if raw[24 + i] != key[i] { same_key = false } }
+    if !same_key {
+        std.sys.Fs.remove(path) ?? ()
+        return Lfm3CacheLoad { hit: false, payload: [], why: "bad: key" }
+    }
+    let payload: Vec<u8> = []
+    for i in LFM3_KV_HEADER..raw.len() { payload.push(raw[i]) }
+    let want = ckv_digest(raw[0..56], payload.view_of())
+    let ok = true
+    for i in 0u64..32u64 { if raw[56 + i] != want[i] { ok = false } }
+    if !ok {
+        std.sys.Fs.remove(path) ?? ()
+        return Lfm3CacheLoad { hit: false, payload: [], why: "bad: digest" }
+    }
+    Lfm3CacheLoad { hit: true, payload: payload, why: "hit" }
+}

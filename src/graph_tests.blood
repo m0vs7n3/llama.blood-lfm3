@@ -1,0 +1,184 @@
+namespace bcpp
+
+priv const GM1: str = "models/l32-1b-q4_0.gguf"
+
+/// "The capital of France is" on 1B, BOS first.
+priv fn france() -> Vec<u32> { [128000u32, 791, 6864, 315, 9822, 374] }
+
+priv fn all_finite(v: [f32]) -> bool {
+    for x in v { if !std.f32.is_finite(x) { return false } }
+    true
+}
+
+/// Greedy tokens after `ids`, `n` steps, the way `generate` runs them.
+priv fn greedy(g: Gpu, m: Model, ids: [u32], n: u32) -> Vec<u32> needs { GpuSys } fails { GpuError } {
+    let np = ids.len()
+    let gr = Graph.open(g, m, (np - 1).to_u32(), n + 1, 1)?
+    gr.prefill(ids[0..np - 1])?
+    let out: Vec<u32> = []
+    let cur = ids[np - 1]
+    for s in 0u32..n {
+        let t = gr.decode_step_ex([cur], [(np - 1).to_u32() + s], [s + 1], 1, true)?
+        out.push(t[0])
+        cur = t[0]
+    }
+    out
+}
+
+test "Graph.open sizes rows and rejects bad agent counts" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let m = Model.open(g, GM1)?
+        let one = Graph.open(g, m, 16, 8, 1)?
+        assert one.prefix_len == 0 && one.max_agents == 1 && one.max_tail == 8
+        let eight = Graph.open(g, m, 16, 8, 8)?
+        assert eight.max_agents == 8
+        let bad = try { let _x = Graph.open(g, m, 16, 8, 17)?; "none" } catch { GpuError { message } => message }
+        assert bad != "none"
+    }
+}
+
+test "debug_forward on 1B gives finite outputs of the right size" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let m = Model.open(g, GM1)?
+        let ids = france()
+        let gr = Graph.open(g, m, ids.len().to_u32(), 8, 1)?
+        let d = gr.debug_forward(ids)?
+        assert d.layer0.len() == ids.len() * 2048
+        assert d.logits.len() == 128256
+        assert all_finite(d.layer0) && all_finite(d.logits)
+        assert gr.prefix_len == 5
+    }
+}
+
+test "greedy decoding on 1B is deterministic and matches the decode argmax" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let m = Model.open(g, GM1)?
+        let ids = france()
+        let a = greedy(g, m, ids, 8)?
+        let b = greedy(g, m, ids, 8)?
+        assert a.len() == 8 && a == b
+        // " Paris" is the reference argmax for this prompt (tests/check_logits.py).
+        assert a[0] == 12366
+        for t in a { assert !is_eog(t) }
+    }
+}
+
+test "decode_step rejects an empty tail" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let m = Model.open(g, GM1)?
+        let gr = Graph.open(g, m, 4, 4, 1)?
+        let r = try { let _x = gr.decode_step([128000u32], [0u32], [0u32], 1)?; "none" } catch { GpuError { message } => message }
+        assert r != "none"
+    }
+}
+
+test "logits_row agrees with the decode argmax" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let m = Model.open(g, GM1)?
+        let ids = france()
+        let gr = Graph.open(g, m, 5, 2, 1)?
+        gr.prefill(ids[0..5])?
+        let t = gr.decode_step([ids[5]], [5u32], [1u32], 1)?
+        let row = gr.logits_row(0)?
+        assert row.len() == 128256 && all_finite(row)
+        let s = Sampler.new(SampleParams.greedy())
+        assert s.sample(mut row)? == t[0] && t[0] == 12366
+        let bad = try { let _x = gr.logits_row(1)?; "none" } catch { GpuError { message } => message }
+        assert bad != "none"
+    }
+}
+
+test "a one-token prompt decodes with an empty prefill" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let m = Model.open(g, GM1)?
+        let bos: Vec<u32> = [128000u32]
+        let a = greedy(g, m, bos, 6)?
+        let b = greedy(g, m, bos, 6)?
+        assert a.len() == 6 && a == b
+        // Sampling on the same graph reads finite logits.
+        let gr = Graph.open(g, m, 0, 2, 1)?
+        gr.prefill(bos[0..0])?
+        assert gr.prefix_len == 0
+        let _t = gr.decode_step([128000u32], [0u32], [1u32], 1)?
+        let row = gr.logits_row(0)?
+        assert all_finite(row)
+        let s = Sampler.new(SampleParams { temperature: 0.8f32, top_k: 40, top_p: 0.95f32, min_p: 0.05f32, repeat_penalty: 1.0f32, repeat_last_n: 64, seed: 1 })
+        let tok = s.sample(mut row)?
+        assert tok < 128256
+    }
+}
+
+test "token and end-of-generation ids outside the model's vocabulary are refused" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let m = Model.open(g, GM1)?
+        let nv = m.config.n_vocab
+        let gr = Graph.open(g, m, 4, 4, 1)?
+        let p = try { gr.prefill([128000u32, nv])?; "none" } catch { GpuError { message } => message }
+        assert p != "none"
+        assert gr.prefix_len == 0
+        let d = try { let _x = gr.decode_step_ex([nv], [0u32], [1u32], 1, false)?; "none" } catch { GpuError { message } => message }
+        assert d != "none"
+        let e = try { gr.set_eog([128001u32, nv])?; "none" } catch { GpuError { message } => message }
+        assert e != "none"
+        gr.set_eog([128001u32, 128009])?
+        let tok = Tokenizer.from_head(m.head)?
+        tok.check_model(nv)?
+        let small = try { tok.check_model(128001)?; "none" } catch { GpuError { message } => message }
+        assert small != "none"
+    }
+}
+
+test "row sizes switch on the same buffers and a truncated prefix is reused" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let m = Model.open(g, GM1)?
+        let ids = france()
+        let want = greedy(g, m, ids, 6)?
+        let gr = Graph.open(g, m, 16, 16, 16)?
+        let early = try { gr.set_rows(1)?; "none" } catch { GpuError { message } => message }
+        assert early != "none"
+        gr.open_row_sizes()?
+        gr.prefill(ids[0..5])?
+        // Row 0 keeps its own tail while the step grows to 8 and 16 rows and shrinks again.
+        let cur = ids[5]
+        let got: Vec<u32> = []
+        for s in 0u32..6 {
+            let rows: u32 = [1u32, 2, 8, 9, 16, 1][s.to_u64()]
+            gr.set_rows(rows)?
+            let toks: Vec<u32> = Vec.filled(rows.to_u64(), cur)
+            let out = gr.decode_step_ex(toks, Vec.filled(rows.to_u64(), 5 + s), Vec.filled(rows.to_u64(), s + 1), rows, true)?
+            got.push(out[0])
+            cur = out[0]
+        }
+        assert got == want
+        let many = try { gr.set_rows(17)?; "none" } catch { GpuError { message } => message }
+        assert many != "none"
+        // Another prompt over the kept first 3 tokens, then the first prompt again.
+        gr.truncate(3)?
+        gr.prefill([13u32, 13])?
+        gr.truncate(3)?
+        let up = try { gr.truncate(4)?; "none" } catch { GpuError { message } => message }
+        assert up != "none"
+        gr.prefill(ids[3..5])?
+        gr.set_rows(1)?
+        assert gr.decode_step([ids[5]], [5u32], [1u32], 1)?[0] == want[0]
+        gr.reset()
+        assert gr.prefix_len == 0
+    }
+}
+
+test "Graph.open rejects tail KV caches that exceed u32 element indexing" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let m = Model.open(g, GM1)?
+        let e = try { let _x = Graph.open(g, m, 16, 40000, 16)?; "none" } catch { GpuError { message } => message }
+        assert e.contains("u32 element index limit")
+    }
+}

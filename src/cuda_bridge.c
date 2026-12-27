@@ -1,0 +1,588 @@
+// CUDA driver bridge: the bc_* functions of metal_bridge.h on Linux.
+// libcuda.so.1 is opened at run time, so the build needs no CUDA SDK and a machine without an
+// NVIDIA driver gets a clear error. Kernels come from kernels/cuda/*.cu through tools/build_cuda.sh.
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <time.h>
+#include <unistd.h>
+#include "metal_bridge.h"
+
+#if __has_include("kernels/cuda/kernels_fatbin.h")
+#include "kernels/cuda/kernels_fatbin.h"
+#define BC_HAVE_KERNELS 1
+#else
+#define BC_HAVE_KERNELS 0
+#endif
+
+// The part of the CUDA driver API that this file uses (cuda.h, CUDA 12).
+typedef int CUresult;
+typedef int CUdevice;
+typedef unsigned long long CUdeviceptr;
+typedef struct CUctx_st *CUcontext;
+typedef struct CUmod_st *CUmodule;
+typedef struct CUfunc_st *CUfunction;
+typedef struct CUstream_st *CUstream;
+typedef struct CUevent_st *CUevent;
+enum { CU_FUNC_MAX_THREADS = 0, CU_FUNC_SHARED_BYTES = 1 };
+
+#define BC_CUDA_API(X)                                                                              \
+    X(cuInit, "cuInit", (unsigned))                                                                 \
+    X(cuGetErrorName, "cuGetErrorName", (CUresult, const char **))                                  \
+    X(cuDeviceGetCount, "cuDeviceGetCount", (int *))                                                \
+    X(cuDeviceGet, "cuDeviceGet", (CUdevice *, int))                                                \
+    X(cuDeviceTotalMem, "cuDeviceTotalMem_v2", (size_t *, CUdevice))                                \
+    X(cuPrimaryRetain, "cuDevicePrimaryCtxRetain", (CUcontext *, CUdevice))                         \
+    X(cuPrimaryRelease, "cuDevicePrimaryCtxRelease_v2", (CUdevice))                                 \
+    X(cuCtxSetCurrent, "cuCtxSetCurrent", (CUcontext))                                              \
+    X(cuCtxSynchronize, "cuCtxSynchronize", (void))                                                 \
+    X(cuStreamCreate, "cuStreamCreate", (CUstream *, unsigned))                                     \
+    X(cuStreamDestroy, "cuStreamDestroy_v2", (CUstream))                                            \
+    X(cuMemAlloc, "cuMemAlloc_v2", (CUdeviceptr *, size_t))                                         \
+    X(cuMemFree, "cuMemFree_v2", (CUdeviceptr))                                                     \
+    X(cuMemAllocHost, "cuMemAllocHost_v2", (void **, size_t))                                       \
+    X(cuMemFreeHost, "cuMemFreeHost", (void *))                                                     \
+    X(cuMemsetD8, "cuMemsetD8_v2", (CUdeviceptr, unsigned char, size_t))                            \
+    X(cuMemcpyHtoD, "cuMemcpyHtoD_v2", (CUdeviceptr, const void *, size_t))                         \
+    X(cuMemcpyDtoH, "cuMemcpyDtoH_v2", (void *, CUdeviceptr, size_t))                               \
+    X(cuMemcpyDtoD, "cuMemcpyDtoD_v2", (CUdeviceptr, CUdeviceptr, size_t))                          \
+    X(cuModuleLoadData, "cuModuleLoadData", (CUmodule *, const void *))                             \
+    X(cuModuleUnload, "cuModuleUnload", (CUmodule))                                                 \
+    X(cuModuleGetFunction, "cuModuleGetFunction", (CUfunction *, CUmodule, const char *))           \
+    X(cuFuncGetAttribute, "cuFuncGetAttribute", (int *, int, CUfunction))                           \
+    X(cuFuncGetParamInfo, "cuFuncGetParamInfo", (CUfunction, size_t, size_t *, size_t *))           \
+    X(cuLaunchKernel, "cuLaunchKernel", (CUfunction, unsigned, unsigned, unsigned, unsigned,        \
+                                         unsigned, unsigned, unsigned, CUstream, void **, void **)) \
+    X(cuEventCreate, "cuEventCreate", (CUevent *, unsigned))                                        \
+    X(cuEventDestroy, "cuEventDestroy_v2", (CUevent))                                               \
+    X(cuEventRecord, "cuEventRecord", (CUevent, CUstream))                                          \
+    X(cuEventSynchronize, "cuEventSynchronize", (CUevent))                                          \
+    X(cuEventElapsedTime, "cuEventElapsedTime", (float *, CUevent, CUevent))
+
+static struct {
+#define X(field, symbol, args) CUresult (*field) args;
+    BC_CUDA_API(X)
+#undef X
+} cu;
+
+static _Thread_local char bc_err[2048];
+static int32_t bc_fail(const char *msg) { snprintf(bc_err, sizeof bc_err, "%s", msg ? msg : "unknown error"); return -1; }
+static int32_t bc_fail_cu(CUresult r, const char *what) {
+    const char *name = NULL;
+    if (cu.cuGetErrorName(r, &name) != 0 || !name) name = "unknown CUDA error";
+    snprintf(bc_err, sizeof bc_err, "%s: %s (%d)", what, name, r);
+    return -1;
+}
+// Returns from the calling function when a driver call fails.
+#define CU_TRY(call, what) do { CUresult r_ = (call); if (r_ != 0) return bc_fail_cu(r_, what); } while (0)
+
+uint64_t bc_last_error(uint8_t *buf, size_t len) {
+    size_t n = strlen(bc_err);
+    memcpy(buf, bc_err, n < len ? n : len);
+    return n < len ? n : len;
+}
+
+// Opens libcuda.so.1 once per process. bc_err is per thread, so the text is kept for later callers.
+static pthread_once_t bc_once = PTHREAD_ONCE_INIT;
+static char bc_driver_err[256];
+static void bc_load_driver(void) {
+    void *so = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!so) { snprintf(bc_driver_err, sizeof bc_driver_err, "no NVIDIA driver found (cannot load libcuda.so.1)"); return; }
+#define X(field, symbol, args)                                                                      \
+    *(void **)&cu.field = dlsym(so, symbol);                                                        \
+    if (!cu.field) { snprintf(bc_driver_err, sizeof bc_driver_err, "the NVIDIA driver is too old: no %s", symbol); return; }
+    BC_CUDA_API(X)
+#undef X
+    CUresult r = cu.cuInit(0);
+    if (r != 0) {
+        const char *name = NULL;
+        cu.cuGetErrorName(r, &name);
+        snprintf(bc_driver_err, sizeof bc_driver_err, "no NVIDIA GPU available: cuInit: %s", name ? name : "unknown CUDA error");
+    }
+}
+
+// Every handle points to one of these. `kind` comes first, so bc_release knows what it holds.
+enum { BC_SLOTS = 31, BC_WORDS = 64 };
+enum { BC_DEV = 0xB1D0, BC_QUEUE, BC_BUF, BC_LIB, BC_PIPE, BC_CB, BC_ENC };
+
+// Everything made from a device keeps it alive, as Metal objects do. The same holds for a library
+// and its pipelines.
+typedef struct { uint32_t kind; atomic_uint refs; CUdevice id; CUcontext ctx; uint64_t total; _Atomic uint64_t allocated; } bc_dev;
+typedef struct { uint32_t kind; bc_dev *dev; CUstream stream; CUevent epoch; uint64_t epoch_ns; } bc_queue;
+typedef struct { uint32_t kind; bc_dev *dev; CUdeviceptr ptr; uint64_t len; uint8_t *map; } bc_buf; // map: host view of a model file
+typedef struct { uint32_t kind; atomic_uint refs; bc_dev *dev; CUmodule mod; } bc_lib;
+typedef struct { uint32_t kind; bc_lib *lib; CUfunction fn; uint32_t consts[5]; uint32_t max_threads, shared_bytes, n_args, words_mask, req_tx, req_ty, req_tz, arg_bytes[BC_SLOTS + 1]; } bc_pipe;
+typedef struct { uint32_t kind; bc_queue *queue; CUevent start, end; int started; } bc_cb;
+
+// Arguments by index. The kernel receives index 0, 1, ... in order, buffers as pointers and u32 blocks
+// as structs by value, then the 5 constants. common.cuh lists the order for every kernel.
+typedef struct { uint32_t bytes; int is_words; CUdeviceptr ptr; uint32_t words[BC_WORDS]; } bc_slot; // bytes: 0 when not bound
+typedef struct { uint32_t kind; bc_cb *cb; bc_pipe *pipe; uint32_t shared_bytes; bc_slot slots[BC_SLOTS]; } bc_enc;
+
+static void *bc_get(uint64_t h, uint32_t kind) {
+    void *p = (void *)(uintptr_t)h;
+    return p && *(uint32_t *)p == kind ? p : NULL;
+}
+static uint64_t bc_handle(void *p) { return (uint64_t)(uintptr_t)p; }
+static int32_t bc_use(bc_dev *d) { CU_TRY(cu.cuCtxSetCurrent(d->ctx), "cuCtxSetCurrent"); return 0; }
+static bc_dev *bc_dev_ref(bc_dev *d) { atomic_fetch_add(&d->refs, 1); return d; }
+static void bc_dev_unref(bc_dev *d) {
+    if (atomic_fetch_sub(&d->refs, 1) != 1) return;
+    cu.cuPrimaryRelease(d->id);
+    free(d);
+}
+static void bc_lib_unref(bc_lib *l) {
+    if (atomic_fetch_sub(&l->refs, 1) != 1) return;
+    if (l->mod) cu.cuModuleUnload(l->mod);
+    bc_dev_unref(l->dev);
+    free(l);
+}
+static uint64_t bc_now_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+}
+
+int32_t bc_device_open(uint64_t *out_dev, uint64_t *out_queue) {
+    pthread_once(&bc_once, bc_load_driver);
+    if (bc_driver_err[0]) return bc_fail(bc_driver_err);
+    int n = 0;
+    CU_TRY(cu.cuDeviceGetCount(&n), "cuDeviceGetCount");
+    if (n < 1) return bc_fail("no NVIDIA GPU found");
+    CUdevice id;
+    size_t total = 0;
+    CU_TRY(cu.cuDeviceGet(&id, 0), "cuDeviceGet");
+    CU_TRY(cu.cuDeviceTotalMem(&total, id), "cuDeviceTotalMem");
+    bc_dev *d = calloc(1, sizeof *d);
+    if (!d) return bc_fail("out of memory");
+    // The primary context is shared, so a second Gpu.open costs no extra GPU memory.
+    CUresult r = cu.cuPrimaryRetain(&d->ctx, id);
+    if (r != 0) { free(d); return bc_fail_cu(r, "cuDevicePrimaryCtxRetain"); }
+    d->kind = BC_DEV; d->id = id; d->total = total;
+    atomic_store(&d->refs, 1);
+    bc_queue *q = calloc(1, sizeof *q);
+    if (!q) { bc_dev_unref(d); return bc_fail("out of memory"); }
+    q->kind = BC_QUEUE; q->dev = bc_dev_ref(d);
+    r = cu.cuCtxSetCurrent(d->ctx);
+    // Flags 0: the stream runs in order with the plain copy calls below.
+    if (r == 0) r = cu.cuStreamCreate(&q->stream, 0);
+    if (r == 0) r = cu.cuEventCreate(&q->epoch, 0);
+    if (r == 0) r = cu.cuEventRecord(q->epoch, q->stream);
+    if (r == 0) r = cu.cuEventSynchronize(q->epoch);
+    if (r != 0) { bc_fail_cu(r, "cannot create a CUDA stream"); bc_release(bc_handle(q)); bc_dev_unref(d); return -1; }
+    q->epoch_ns = bc_now_ns();
+    *out_dev = bc_handle(d); *out_queue = bc_handle(q);
+    return 0;
+}
+uint64_t bc_device_info(uint64_t dev, uint32_t what) {
+    bc_dev *d = bc_get(dev, BC_DEV);
+    if (!d) return 0;
+    switch (what) {
+        case 0: case 1: return d->total;
+        case 2: return atomic_load(&d->allocated);
+        case 5: return (uint64_t)getpagesize();
+        default: return 0;
+    }
+}
+
+static int32_t bc_alloc(uint64_t dev, uint64_t len, bc_buf **out) {
+    bc_dev *d = bc_get(dev, BC_DEV);
+    if (!d) return bc_fail("not a device");
+    if (bc_use(d) != 0) return -1;
+    CUdeviceptr p = 0;
+    CU_TRY(cu.cuMemAlloc(&p, len), "cuMemAlloc");
+    bc_buf *b = calloc(1, sizeof *b);
+    if (!b) { cu.cuMemFree(p); return bc_fail("out of memory"); }
+    *b = (bc_buf){ .kind = BC_BUF, .dev = bc_dev_ref(d), .ptr = p, .len = len };
+    atomic_fetch_add(&d->allocated, len);
+    *out = b;
+    return 0;
+}
+// Uploads the file through one pinned staging block. The mapping stays, so the header reads that
+// follow need no GPU copy. bc_release drops both.
+int32_t bc_map_file(uint64_t dev, const uint8_t *path, size_t path_len, uint64_t *out_buf, uint64_t *out_file_len) {
+    char p[4096];
+    if (path_len >= sizeof p) return bc_fail("path too long");
+    memcpy(p, path, path_len); p[path_len] = 0;
+    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return bc_fail(strerror(errno));
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) { close(fd); return bc_fail("cannot stat model file"); }
+    size_t page = (size_t)getpagesize();
+    size_t map_len = ((size_t)st.st_size + page - 1) & ~(page - 1);
+    void *m = mmap(NULL, map_len, PROT_READ, MAP_SHARED, fd, 0);
+    int map_errno = errno;
+    close(fd);
+    if (m == MAP_FAILED) return bc_fail(strerror(map_errno));
+    bc_buf *b = NULL;
+    if (bc_alloc(dev, map_len, &b) != 0) { munmap(m, map_len); return -1; }
+    b->map = m;
+    const size_t chunk = (size_t)64 << 20;
+    void *staging = NULL;
+    CUresult r = cu.cuMemAllocHost(&staging, map_len < chunk ? map_len : chunk);
+    for (size_t off = 0; r == 0 && off < map_len; off += chunk) {
+        size_t n = map_len - off < chunk ? map_len - off : chunk;
+        memcpy(staging, (const uint8_t *)m + off, n);
+        r = cu.cuMemcpyHtoD(b->ptr + off, staging, n);
+    }
+    if (staging) cu.cuMemFreeHost(staging);
+    if (r != 0) { bc_fail_cu(r, "model upload"); bc_release(bc_handle(b)); return -1; }
+    *out_buf = bc_handle(b); *out_file_len = (uint64_t)st.st_size;
+    return 0;
+}
+int32_t bc_buffer_new(uint64_t dev, uint64_t len, uint64_t *out_buf) {
+    bc_buf *b = NULL;
+    if (bc_alloc(dev, len, &b) != 0) return -1;
+    // A new Metal buffer holds zeros, and callers rely on it.
+    CUresult r = cu.cuMemsetD8(b->ptr, 0, len);
+    if (r != 0) { bc_fail_cu(r, "cuMemsetD8"); bc_release(bc_handle(b)); return -1; }
+    *out_buf = bc_handle(b);
+    return 0;
+}
+int32_t bc_buffer_write(uint64_t buf, uint64_t off, const uint8_t *src, size_t len) {
+    bc_buf *b = bc_get(buf, BC_BUF);
+    if (!b) return bc_fail("buffer write without a buffer");
+    if (off > b->len || len > b->len - off) return bc_fail("buffer write out of range");
+    if (b->map) return bc_fail("a mapped file is read-only");
+    if (len == 0) return 0;
+    if (bc_use(b->dev) != 0) return -1;
+    CU_TRY(cu.cuMemcpyHtoD(b->ptr + off, src, len), "cuMemcpyHtoD");
+    return 0;
+}
+int32_t bc_buffer_read(uint64_t buf, uint64_t off, uint8_t *dst, size_t len) {
+    bc_buf *b = bc_get(buf, BC_BUF);
+    if (!b) return bc_fail("buffer read without a buffer");
+    if (off > b->len || len > b->len - off) return bc_fail("buffer read out of range");
+    if (len == 0) return 0;
+    if (b->map) { memcpy(dst, b->map + off, len); return 0; }
+    if (bc_use(b->dev) != 0) return -1;
+    CU_TRY(cu.cuMemcpyDtoH(dst, b->ptr + off, len), "cuMemcpyDtoH");
+    return 0;
+}
+int32_t bc_buffer_copy(uint64_t dst, uint64_t doff, uint64_t src, uint64_t soff, uint64_t len) {
+    bc_buf *d = bc_get(dst, BC_BUF), *s = bc_get(src, BC_BUF);
+    if (!d || !s) return bc_fail("buffer copy without a buffer");
+    if (doff > d->len || len > d->len - doff) return bc_fail("buffer copy out of range of the destination");
+    if (soff > s->len || len > s->len - soff) return bc_fail("buffer copy out of range of the source");
+    if (d->map) return bc_fail("a mapped file is read-only");
+    if (len == 0 || (d == s && doff == soff)) return 0;
+    if (bc_use(d->dev) != 0) return -1;
+    CUdeviceptr to = d->ptr + doff, from = s->ptr + soff, tmp = 0;
+    // cuMemcpyDtoD does not allow overlapping ranges, so those go through a second allocation.
+    if (d == s && to < from + len && from < to + len) {
+        CU_TRY(cu.cuMemAlloc(&tmp, len), "cuMemAlloc");
+        CUresult r = cu.cuMemcpyDtoD(tmp, from, len);
+        if (r != 0) { cu.cuMemFree(tmp); return bc_fail_cu(r, "cuMemcpyDtoD"); }
+        from = tmp;
+    }
+    CUresult r = cu.cuMemcpyDtoD(to, from, len);
+    // The copy must be done on return, as it is on Metal.
+    if (r == 0) r = cu.cuCtxSynchronize();
+    if (tmp) cu.cuMemFree(tmp);
+    if (r != 0) return bc_fail_cu(r, "cuMemcpyDtoD");
+    return 0;
+}
+int32_t bc_disk_free(const uint8_t *path, size_t path_len, uint64_t *out_bytes) {
+    char p[4096];
+    if (path_len >= sizeof p) return bc_fail("path too long");
+    memcpy(p, path, path_len); p[path_len] = 0;
+    struct statvfs v;
+    if (statvfs(p, &v) != 0) return bc_fail(strerror(errno));
+    *out_bytes = (uint64_t)v.f_bavail * (uint64_t)v.f_frsize;
+    return 0;
+}
+
+int32_t bc_library_new(uint64_t dev, uint64_t *out_lib) {
+    bc_dev *d = bc_get(dev, BC_DEV);
+    if (!d) return bc_fail("not a device");
+#if BC_HAVE_KERNELS
+    if (bc_use(d) != 0) return -1;
+    CUmodule mod = NULL;
+    CU_TRY(cu.cuModuleLoadData(&mod, bc_kernels_fatbin), "cannot load the CUDA kernels");
+    bc_lib *l = calloc(1, sizeof *l);
+    if (!l) { cu.cuModuleUnload(mod); return bc_fail("out of memory"); }
+    l->kind = BC_LIB; l->dev = bc_dev_ref(d); l->mod = mod;
+    atomic_store(&l->refs, 1);
+    *out_lib = bc_handle(l);
+    return 0;
+#else
+    (void)out_lib;
+    return bc_fail("built without CUDA kernels: run tools/build_cuda.sh, then build again");
+#endif
+}
+// Maps each kernel name to its parameter-vs-buffer bitmask and required block geometry (matches common.cuh).
+static int bc_kernel_contract(const char *s, const uint32_t consts[5], uint32_t *words_mask,
+                              uint32_t *req_tx, uint32_t *req_ty, uint32_t *req_tz) {
+    *req_ty = 1; *req_tz = 1;
+    if (strncmp(s, "mul_mm_pre_", 11) == 0) { *words_mask = 1u << 3; *req_tx = 256; return 1; }
+    if (strncmp(s, "mul_mm_dec_", 11) == 0) {
+        *words_mask = 1u << 3;
+        size_t len = strlen(s);
+        if (len >= 3 && strcmp(s + len - 3, "_r1") == 0) *req_tx = 128;
+        else if (len >= 4 && strcmp(s + len - 4, "_r16") == 0) *req_tx = 256;
+        else if (len >= 3 && strcmp(s + len - 3, "_r8") == 0)
+            *req_tx = (strncmp(s + 11, "q4_0_", 5) == 0 || strncmp(s + 11, "q4_1_", 5) == 0) ? 512 : 256;
+        else return 0;
+        return 1;
+    }
+    if (strncmp(s, "embed_", 6) == 0) { *words_mask = 1u << 3; *req_tx = 256; return 1; }
+    if (strcmp(s, "rms_norm") == 0) { *words_mask = 1u << 3; *req_tx = 256; return 1; }
+    if (strcmp(s, "add_rms_norm") == 0) { *words_mask = 1u << 4; *req_tx = 256; return 1; }
+    if (strncmp(s, "rope_q", 6) == 0) { *words_mask = 1u << 4; *req_tx = 64; return 1; }
+    if (strncmp(s, "kv_store", 8) == 0) { *words_mask = 1u << 7; *req_tx = 64; return 1; }
+    if (strcmp(s, "swiglu") == 0 || strcmp(s, "add") == 0) { *words_mask = 1u << 3; *req_tx = 256; return 1; }
+    if (strcmp(s, "argmax") == 0) { *words_mask = 1u << 2; *req_tx = 1024; return 1; }
+    if (strncmp(s, "attn_prefix_", 12) == 0) { *words_mask = 1u << 5; *req_tx = consts[3]; return consts[3] > 0; }
+    if (strcmp(s, "attn_merge") == 0) { *words_mask = 1u << 3; *req_tx = consts[3] / 4; return consts[3] >= 4; }
+    if (strncmp(s, "attn_tail_", 10) == 0) { *words_mask = 1u << 5; *req_tx = 128; return 1; }
+    if (strncmp(s, "attn_prefill_", 13) == 0) { *words_mask = (1u << 4) | (1u << 5); *req_tx = consts[3]; return consts[3] > 0; }
+    return 0;
+}
+
+int32_t bc_pipeline_new(uint64_t dev, uint64_t lib, const uint8_t *name, size_t name_len,
+                        const uint32_t *consts, size_t n_consts, uint64_t *out_pipe) {
+    bc_dev *d = bc_get(dev, BC_DEV);
+    bc_lib *l = bc_get(lib, BC_LIB);
+    if (!d || !l) return bc_fail("pipeline without a device or a library");
+    char s[128];
+    if (name_len >= sizeof s) return bc_fail("kernel name too long");
+    memcpy(s, name, name_len); s[name_len] = 0;
+    if (n_consts > 5) return bc_fail("a kernel takes at most 5 constants");
+    uint32_t c_vals[5] = {0};
+    if (n_consts) memcpy(c_vals, consts, n_consts * 4);
+    if (bc_use(d) != 0) return -1;
+    CUfunction fn = NULL;
+    CUresult r = cu.cuModuleGetFunction(&fn, l->mod, s);
+    if (r != 0) {
+        char what[192];
+        snprintf(what, sizeof what, "no CUDA kernel %s", s);
+        return bc_fail_cu(r, what);
+    }
+    uint32_t words_mask = 0, req_tx = 0, req_ty = 1, req_tz = 1;
+    if (!bc_kernel_contract(s, c_vals, &words_mask, &req_tx, &req_ty, &req_tz)) {
+        char what[192];
+        snprintf(what, sizeof what, "unknown CUDA kernel contract for %s", s);
+        return bc_fail(what);
+    }
+    int threads = 0, shared = 0;
+    CU_TRY(cu.cuFuncGetAttribute(&threads, CU_FUNC_MAX_THREADS, fn), "cuFuncGetAttribute");
+    CU_TRY(cu.cuFuncGetAttribute(&shared, CU_FUNC_SHARED_BYTES, fn), "cuFuncGetAttribute");
+    // The argument sizes the kernel declares. Consts is last and no other argument has its size, so the
+    // walk stops there: asking for an index past the end is an API error that memcheck reports.
+    uint32_t n_args = 0, arg_bytes[BC_SLOTS + 1];
+    size_t off, bytes;
+    while (n_args <= BC_SLOTS && cu.cuFuncGetParamInfo(fn, n_args, &off, &bytes) == 0) {
+        arg_bytes[n_args++] = (uint32_t)bytes;
+        if (bytes == sizeof(uint32_t[5])) break;
+    }
+    if (n_args == 0 || arg_bytes[n_args - 1] != sizeof(uint32_t[5])) return bc_fail("a CUDA kernel must take Consts as its last argument");
+    bc_pipe *p = calloc(1, sizeof *p);
+    if (!p) return bc_fail("out of memory");
+    p->n_args = n_args;
+    p->words_mask = words_mask;
+    p->req_tx = req_tx; p->req_ty = req_ty; p->req_tz = req_tz;
+    memcpy(p->arg_bytes, arg_bytes, n_args * sizeof arg_bytes[0]);
+    p->kind = BC_PIPE; p->lib = l; p->fn = fn;
+    p->max_threads = (uint32_t)threads; p->shared_bytes = (uint32_t)shared;
+    atomic_fetch_add(&l->refs, 1);
+    memcpy(p->consts, c_vals, sizeof c_vals);
+    *out_pipe = bc_handle(p);
+    return 0;
+}
+uint64_t bc_pipeline_info(uint64_t pipe, uint32_t what) {
+    bc_pipe *p = bc_get(pipe, BC_PIPE);
+    return !p ? 0 : what == 0 ? p->max_threads : what == 1 ? 32 : p->shared_bytes;
+}
+// cuMemAlloc memory always stays on the GPU.
+int32_t bc_residency_new(uint64_t dev, uint64_t queue, const uint64_t *bufs, size_t n, uint64_t *out_set) {
+    (void)dev; (void)queue; (void)bufs; (void)n;
+    *out_set = 0;
+    return 0;
+}
+
+int32_t bc_cb_begin(uint64_t queue, uint64_t *out_cb, uint64_t *out_enc) {
+    bc_queue *q = bc_get(queue, BC_QUEUE);
+    if (!q) return bc_fail("not a queue");
+    if (bc_use(q->dev) != 0) return -1;
+    bc_cb *c = calloc(1, sizeof *c);
+    bc_enc *e = calloc(1, sizeof *e);
+    if (!c || !e) { free(c); free(e); return bc_fail("out of memory"); }
+    c->kind = BC_CB; c->queue = q;
+    e->kind = BC_ENC; e->cb = c;
+    CUresult r = cu.cuEventCreate(&c->start, 0);
+    if (r == 0) r = cu.cuEventCreate(&c->end, 0);
+    if (r != 0) { bc_release(bc_handle(c)); free(e); return bc_fail_cu(r, "cuEventCreate"); }
+    *out_cb = bc_handle(c); *out_enc = bc_handle(e);
+    return 0;
+}
+// Starts a new argument list: leftovers of the last kernel would hide a missing binding.
+int32_t bc_enc_pipeline(uint64_t enc, uint64_t pipe) {
+    bc_enc *e = bc_get(enc, BC_ENC);
+    bc_pipe *p = bc_get(pipe, BC_PIPE);
+    if (!e || !p) return bc_fail("bad pipeline binding");
+    e->pipe = p; e->shared_bytes = 0;
+    for (int i = 0; i < BC_SLOTS; i++) e->slots[i].bytes = 0;
+    return 0;
+}
+int32_t bc_enc_buffer(uint64_t enc, uint32_t index, uint64_t buf, uint64_t off) {
+    bc_enc *e = bc_get(enc, BC_ENC);
+    bc_buf *b = bc_get(buf, BC_BUF);
+    if (!e || !b || off >= b->len || index >= BC_SLOTS) return bc_fail("bad buffer binding");
+    bc_slot *s = &e->slots[index];
+    s->bytes = sizeof s->ptr; s->is_words = 0; s->ptr = b->ptr + off;
+    return 0;
+}
+int32_t bc_enc_u32s(uint64_t enc, uint32_t index, const uint32_t *src, size_t n) {
+    bc_enc *e = bc_get(enc, BC_ENC);
+    if (!e || n == 0 || n > BC_WORDS || index >= BC_SLOTS) return bc_fail("bad params binding");
+    bc_slot *s = &e->slots[index];
+    s->bytes = (uint32_t)n * 4; s->is_words = 1;
+    memcpy(s->words, src, n * 4);
+    return 0;
+}
+int32_t bc_enc_threadgroup_mem(uint64_t enc, uint32_t index, uint64_t bytes) {
+    bc_enc *e = bc_get(enc, BC_ENC);
+    if (bytes % 16 != 0) return bc_fail("threadgroup memory must be a multiple of 16");
+    if (!e || index != 0 || bytes > UINT32_MAX) return bc_fail("bad threadgroup memory binding");
+    e->shared_bytes = (uint32_t)bytes;
+    return 0;
+}
+int32_t bc_enc_dispatch(uint64_t enc, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t tx, uint32_t ty, uint32_t tz) {
+    bc_enc *e = bc_get(enc, BC_ENC);
+    if (!e || !e->pipe) return bc_fail("dispatch without a pipeline");
+    bc_pipe *p = e->pipe;
+    bc_cb *c = e->cb;
+    // cuLaunchKernel checks neither the count nor the sizes, so a wrong list would run on garbage.
+    const uint32_t n = p->n_args - 1;
+    void *args[BC_SLOTS + 1];
+    for (uint32_t i = 0; i < BC_SLOTS; i++) {
+        bc_slot *s = &e->slots[i];
+        const uint32_t want = i < n ? p->arg_bytes[i] : 0;
+        if (s->bytes != want) {
+            char msg[96];
+            snprintf(msg, sizeof msg, "kernel argument %u has %u bytes bound, want %u", i, s->bytes, want);
+            return bc_fail(msg);
+        }
+        if (i < n) {
+            const int want_words = (int)((p->words_mask >> i) & 1u);
+            if (s->is_words != want_words) {
+                char msg[96];
+                snprintf(msg, sizeof msg, "kernel argument %u kind mismatch (want %s)", i, want_words ? "params" : "buffer");
+                return bc_fail(msg);
+            }
+            args[i] = s->is_words ? (void *)s->words : (void *)&s->ptr;
+        }
+    }
+    args[n] = p->consts;
+    const uint64_t threads = (uint64_t)tx * ty * tz;
+    if (threads == 0 || !gx || !gy || !gz) return bc_fail("empty dispatch");
+    if (threads > p->max_threads) return bc_fail("too many threads for this kernel");
+    if (p->req_tx && (tx != p->req_tx || ty != p->req_ty || tz != p->req_tz)) {
+        char msg[112];
+        snprintf(msg, sizeof msg, "bad block size (%u,%u,%u), kernel requires (%u,%u,%u)", tx, ty, tz, p->req_tx, p->req_ty, p->req_tz);
+        return bc_fail(msg);
+    }
+    if (bc_use(c->queue->dev) != 0) return -1;
+    if (!c->started) {
+        CU_TRY(cu.cuEventRecord(c->start, c->queue->stream), "cuEventRecord");
+        c->started = 1;
+    }
+    CU_TRY(cu.cuLaunchKernel(p->fn, gx, gy, gz, tx, ty, tz, e->shared_bytes, c->queue->stream, args, NULL), "cuLaunchKernel");
+    return 0;
+}
+// One stream runs its kernels in order.
+int32_t bc_enc_barrier(uint64_t enc) { return bc_get(enc, BC_ENC) ? 0 : bc_fail("not an encoder"); }
+
+int32_t bc_cb_commit(uint64_t cb, uint64_t enc) {
+    bc_cb *c = bc_get(cb, BC_CB);
+    bc_enc *e = bc_get(enc, BC_ENC);
+    if (!c || !e) return bc_fail("commit without a command buffer");
+    free(e);
+    if (bc_use(c->queue->dev) != 0) return -1;
+    if (!c->started) {
+        CU_TRY(cu.cuEventRecord(c->start, c->queue->stream), "cuEventRecord");
+        c->started = 1;
+    }
+    CU_TRY(cu.cuEventRecord(c->end, c->queue->stream), "cuEventRecord");
+    return 0;
+}
+int32_t bc_cb_begin_persist(uint64_t queue, uint64_t *out_cb, uint64_t *out_enc) {
+    (void)queue; (void)out_cb; (void)out_enc;
+    return bc_fail("persistent command buffers are Vulkan-only");
+}
+int32_t bc_cb_end_record(uint64_t cb, uint64_t enc) {
+    (void)cb; (void)enc;
+    return bc_fail("persistent command buffers are Vulkan-only");
+}
+int32_t bc_cb_replay(uint64_t cb) {
+    (void)cb;
+    return bc_fail("persistent command buffers are Vulkan-only");
+}
+int32_t bc_cb_wait_keep(uint64_t cb, uint64_t *t0, uint64_t *t1) {
+    (void)cb; (void)t0; (void)t1;
+    return bc_fail("persistent command buffers are Vulkan-only");
+}
+int32_t bc_cb_drop(uint64_t cb) {
+    (void)cb;
+    return bc_fail("persistent command buffers are Vulkan-only");
+}
+int32_t bc_cb_wait(uint64_t cb, uint64_t *t0, uint64_t *t1) {
+    bc_cb *c = bc_get(cb, BC_CB);
+    if (!c) return bc_fail("wait without a command buffer");
+    bc_queue *q = c->queue;
+    float since_epoch = 0, span = 0;
+    if (bc_use(q->dev) != 0) { bc_release(cb); return -1; }
+    CUresult r = cu.cuEventSynchronize(c->end);
+    if (r == 0) r = cu.cuEventElapsedTime(&since_epoch, q->epoch, c->start);
+    if (r == 0) r = cu.cuEventElapsedTime(&span, c->start, c->end);
+    bc_release(cb);
+    if (r != 0) return bc_fail_cu(r, "command buffer failed");
+    // The span is measured on its own, because a float of milliseconds since the epoch is too coarse.
+    *t0 = q->epoch_ns + (uint64_t)((double)since_epoch * 1e6);
+    *t1 = *t0 + (uint64_t)((double)span * 1e6);
+    return 0;
+}
+
+void bc_release(uint64_t h) {
+    if (!h) return;
+    void *p = (void *)(uintptr_t)h;
+    switch (*(uint32_t *)p) {
+        case BC_DEV: bc_dev_unref(p); return;
+        case BC_QUEUE: {
+            bc_queue *q = p;
+            cu.cuCtxSetCurrent(q->dev->ctx);
+            if (q->epoch) cu.cuEventDestroy(q->epoch);
+            if (q->stream) cu.cuStreamDestroy(q->stream);
+            bc_dev_unref(q->dev);
+            break;
+        }
+        case BC_BUF: {
+            bc_buf *b = p;
+            cu.cuCtxSetCurrent(b->dev->ctx);
+            cu.cuMemFree(b->ptr);
+            if (b->map) munmap(b->map, b->len);
+            atomic_fetch_sub(&b->dev->allocated, b->len);
+            bc_dev_unref(b->dev);
+            break;
+        }
+        case BC_LIB: bc_lib_unref(p); return;
+        case BC_PIPE: bc_lib_unref(((bc_pipe *)p)->lib); break;
+        case BC_CB: {
+            bc_cb *c = p;
+            cu.cuCtxSetCurrent(c->queue->dev->ctx);
+            if (c->start) cu.cuEventDestroy(c->start);
+            if (c->end) cu.cuEventDestroy(c->end);
+            break;
+        }
+        default: break;
+    }
+    free(p);
+}

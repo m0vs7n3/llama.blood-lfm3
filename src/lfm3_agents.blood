@@ -1,0 +1,175 @@
+/// Shared-prefix LFM3 agents: prefills one shared prefix (optionally restored from the BLAKE3 SSD
+/// checkpoint cache), exports the exact hybrid state once, and runs 1-16 suffix continuations
+/// from that state.
+namespace bcpp
+
+priv fn la_write(text: str) needs { std.sys.Stdio } fails { GpuError } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str(text))? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "cannot write to stdout" },
+    }
+}
+
+priv fn la_read_file(file: str) -> str needs { std.sys.Fs } fails { GpuError } {
+    try { std.sys.Fs.read_text(file)? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "cannot read $file" },
+        std.Malformed { .. } => fail GpuError { message: "$file is not UTF-8" },
+    }
+}
+
+priv fn la_parse_suffixes(file: str) -> Vec<str> needs { std.sys.Fs } fails { GpuError } {
+    let text = la_read_file(file)?
+    let v = try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => fail GpuError { message: "suffixes file $file is not valid JSON" },
+    }
+    if !v.is_array() { fail GpuError { message: "suffixes file must be a JSON array of strings" } }
+    let out: Vec<str> = []
+    for i in 0u64..v.len() {
+        let item = try { v.at(i)? } catch { NotFound { .. } => fail GpuError { message: "suffix $i is missing" } }
+        let .Some(s) = item.as_str() else { fail GpuError { message: "suffix $i must be a string" } }
+        out.push(s)
+    }
+    out
+}
+
+pub fn lfm3_agents_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails { GpuError } {
+    let usage = "usage: blood_cpp lfm3-agents MODEL --prefix FILE --suffixes FILE -n N [--ctx N] [--ignore-eos] [--json] [--cache-dir DIR] [--cache-limit N] [--cache-reserve N]\n  Prefills one shared LFM3 prefix once and continues 1-16 suffixes from an exact hybrid-state checkpoint."
+    if args.len() < 2 { fail GpuError { message: usage } }
+    let model_path = args[1].clone()
+    let prefix_file: str = ""
+    let suffixes_file: str = ""
+    let have_prefix = false
+    let have_suffixes = false
+    let n: u32 = 0
+    let have_n = false
+    let ctx: u32 = 4096
+    let ignore_eos = false
+    let json = false
+    let cache_dir: str = ""
+    let cache_limit: u64 = 8_000_000_000
+    let cache_reserve: u64 = 10_000_000_000
+    let i: u64 = 2
+    while i < args.len() {
+        let f = args[i].clone()
+        if f == "--ignore-eos" { ignore_eos = true }
+        else if f == "--json" { json = true }
+        else if i + 1 < args.len() {
+            let v = args[i + 1].clone()
+            if f == "--prefix" { prefix_file = v; have_prefix = true }
+            else if f == "--suffixes" { suffixes_file = v; have_suffixes = true }
+            else if f == "-n" {
+                n = std.num.parse_u32(v) catch { _ => fail GpuError { message: "-n wants a number, got $v" } }
+                have_n = true
+            } else if f == "--ctx" {
+                ctx = std.num.parse_u32(v) catch { _ => fail GpuError { message: "--ctx wants a number, got $v" } }
+            } else if f == "--cache-dir" { cache_dir = v }
+            else if f == "--cache-limit" {
+                cache_limit = std.num.parse_u64(v) catch { _ => fail GpuError { message: "--cache-limit wants a whole number, got $v" } }
+            } else if f == "--cache-reserve" {
+                cache_reserve = std.num.parse_u64(v) catch { _ => fail GpuError { message: "--cache-reserve wants a whole number, got $v" } }
+            } else { fail GpuError { message: usage } }
+            i += 1
+        } else { fail GpuError { message: usage } }
+        i += 1
+    }
+    if !have_prefix || !have_suffixes || !have_n || n == 0 { fail GpuError { message: usage } }
+    let prefix_text = la_read_file(prefix_file)?
+    let suffixes = la_parse_suffixes(suffixes_file)?
+    if suffixes.len() == 0 || suffixes.len() > 16 { fail GpuError { message: "suffixes must hold 1 to 16 strings, got ${suffixes.len()}" } }
+    let g = Gpu.open()?
+    let m = Lfm3Model.open(g, model_path)?
+    let tok = Tokenizer.from_head(m.head)?
+    tok.check_model(m.config.n_vocab)?
+    let prefix_ids = tok.encode(prefix_text, tok.add_bos)
+    if prefix_ids.len() == 0 { fail GpuError { message: "the shared prefix has no tokens" } }
+    let suffix_ids: Vec<Vec<u32>> = []
+    let suffix_lens: Vec<u32> = []
+    let max_len: u64 = 0
+    for suf in suffixes {
+        let ids = tok.encode(suf, false)
+        if ids.len() == 0 { fail GpuError { message: "a suffix has no tokens" } }
+        let total = prefix_ids.len() + ids.len() + n.to_u64()
+        if total > max_len { max_len = total }
+        suffix_lens.push(ids.len().to_u32())
+        suffix_ids.push(ids)
+    }
+    if max_len > ctx.to_u64() { fail GpuError { message: "prefix plus suffix plus n needs $max_len tokens, exceeds --ctx $ctx" } }
+    let gr = Lfm3Graph.open(g, m, ctx)?
+    gr.set_eog(tok.eog)?
+    let t0 = std.perf.now_ns()
+    let cache_status: str = if cache_dir.is_empty() { "off" } else { "miss" }
+    let cache_key: [u8; 32] = [0x11u8; 32]
+    let ckpt: Vec<u8> = []
+    if !cache_dir.is_empty() {
+        let fd = lfm3_buf_digest(m.buf, m.file_len)?
+        let mid = lfm3_model_id(fd, m.file_len)
+        cache_key = lfm3_prefix_key(mid, prefix_ids)
+        let loaded = lfm3_cache_load(cache_dir, cache_key)
+        if loaded.hit {
+            if try { gr.import_state(loaded.payload)?; true } catch { GpuError { .. } => false } {
+                ckpt = loaded.payload
+                cache_status = "hit"
+            } else {
+                // Stale or foreign checkpoint format: drop it and recompute the prefix below.
+                lfm3_cache_invalidate(cache_dir, cache_key)
+            }
+        }
+    }
+    if cache_status != "hit" {
+        gr.prefill(prefix_ids)?
+        ckpt = gr.export_state()?
+        if !cache_dir.is_empty() {
+            let saved = lfm3_cache_save(cache_dir, cache_limit, cache_reserve, cache_key, ckpt)
+            if saved != "saved" && saved != "had" { cache_status = "miss:$saved" }
+        }
+    }
+    let t1 = std.perf.now_ns()
+    let outputs: Vec<Vec<u32>> = []
+    for a in 0u64..suffix_ids.len() {
+        gr.import_state(ckpt)?
+        let pos = prefix_ids.len().to_u32()
+        for t in suffix_ids[a] {
+            gr.step(t, pos)?
+            pos += 1
+        }
+        let row: Vec<u32> = []
+        while row.len() < n.to_u64() {
+            let t = gr.last_token()?
+            let tt: u32 = t
+            if ignore_eos && tok.is_eog(tt) {
+                let row_l = gr.logits()?
+                let best: u32 = 0
+                let best_v = std.f32.from_bits(0xFF800000u32)
+                for id in 0u32..m.config.n_vocab {
+                    if !tok.eog.contains(id) && row_l[id.to_u64()] > best_v { best = id; best_v = row_l[id.to_u64()] }
+                }
+                tt = best
+            }
+            if !ignore_eos && tok.is_eog(tt) { break }
+            row.push(tt)
+            if row.len() >= n.to_u64() { break }
+            if pos >= ctx { break }
+            gr.step(tt, pos)?
+            pos += 1
+        }
+        outputs.push(row)
+    }
+    let t2 = std.perf.now_ns()
+    if json {
+        let rows_json: str = "["
+        for a in 0u64..outputs.len() {
+            if a > 0 { rows_json.push(", ") }
+            rows_json.push(lfm3_json_ids(outputs[a]))
+        }
+        rows_json.push("]")
+        la_write("{\"prefix_tokens\": ${prefix_ids.len()}, \"suffix_lens\": ${lfm3_json_ids(suffix_lens)}, \"agents\": ${outputs.len()}, \"tokens\": $rows_json, \"cache\": \"$cache_status\", \"prefill_ms\": ${(t1 - t0) / 1_000_000}, \"decode_ms\": ${(t2 - t1) / 1_000_000}}\n")?
+    } else {
+        for a in 0u64..outputs.len() {
+            let dec = Utf8Decoder.new()
+            let line: str = "agent $a: "
+            for t in outputs[a] { line.push(dec.push(tok.token_bytes(t))) }
+            line.push(dec.finish())
+            line.push("\n")
+            la_write(line)?
+        }
+    }
+}

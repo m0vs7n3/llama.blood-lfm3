@@ -1,0 +1,120 @@
+/// What both APIs share on the way out: a reply under construction. Events go in, and the bytes
+/// for the client come out in `out`.
+namespace llama_blood_server
+
+@derive(Copy, Eq)
+pub enum Api { OpenAi, Anthropic }
+
+/// Why a reply ended.
+pub enum Finish {
+    /// The model ended its turn.
+    Stop
+    Length
+    /// A stop string of the request.
+    StopString(str)
+    Error(str)
+}
+
+/// A finished tool call, kept for a reply without streaming.
+pub struct Call { pub id: str, pub name: str, pub args: str }
+
+pub struct Reply {
+    pub api: Api
+    pub stream: bool
+    /// OpenAI: send a usage chunk at the end of the stream.
+    pub usage: bool
+    /// Unique part of every id in this reply.
+    pub tag: str
+    pub model: str
+    /// Unix time in seconds.
+    pub created: i64
+    pub prompt_tokens: u64
+    pub made: u64
+    /// Reply so far, for a reply without streaming.
+    pub text: str
+    /// Reasoning so far, surfaced as its own field/block alongside the visible reply.
+    pub thinking: str
+    pub calls: Vec<Call>
+    pub n_calls: u64
+    /// Anthropic: number of content blocks so far, and whether the last one is an open text block.
+    pub blocks: u64
+    pub open: bool
+    /// Anthropic: whether the open block is a thinking block.
+    pub topen: bool
+    pub out: std.bytes.Bytes
+}
+
+pub fn Reply.new(api: Api, stream: bool, usage: bool, tag: str, model: str, created: i64, prompt_tokens: u64) -> Reply {
+    Reply {
+        api: api, stream: stream, usage: usage, tag: tag.clone(), model: model.clone(), created: created, prompt_tokens: prompt_tokens,
+        made: 0, text: "", thinking: "", calls: [], n_calls: 0, blocks: 0, open: false, topen: false, out: std.bytes.Bytes.new(),
+    }
+}
+
+/// Writes the start of a stream, so the client sees at once that its request is in.
+pub fn Reply.begin(mut r: Reply) {
+    if !r.stream { return }
+    match r.api {
+        .OpenAi => openai_begin(mut r)
+        .Anthropic => anthropic_begin(mut r)
+    }
+}
+
+pub fn Reply.event(mut r: Reply, ev: Ev) {
+    match ev {
+        .Text(s) => {
+            if !r.stream {
+                r.text.push(s)
+                return
+            }
+            match r.api {
+                .OpenAi => openai_text(mut r, s)
+                .Anthropic => anthropic_text(mut r, s)
+            }
+        }
+        .Think(s) => {
+            r.thinking.push(s.clone())
+            if !r.stream { return }
+            match r.api {
+                .OpenAi => openai_think(mut r, s)
+                .Anthropic => anthropic_think(mut r, s)
+            }
+        }
+        .Call { name, args } => {
+            let prefix: str = if r.api == Api.OpenAi { "call_" } else { "toolu_" }
+            let c = Call { id: "$prefix${r.tag}_${r.n_calls}", name: name.clone(), args: args.clone() }
+            if r.stream {
+                match r.api {
+                    .OpenAi => openai_call(mut r, c)
+                    .Anthropic => anthropic_call(mut r, c)
+                }
+            } else {
+                r.calls.push(c)
+            }
+            r.n_calls += 1
+        }
+    }
+}
+
+/// Writes the end of a stream, or the whole body of a reply without streaming.
+pub fn Reply.end(mut r: Reply, why: Finish) {
+    match r.api {
+        .OpenAi => openai_end(mut r, why)
+        .Anthropic => anthropic_end(mut r, why)
+    }
+}
+
+/// An error body in the style of `api`.
+pub fn error_json(api: Api, status: u16, message: str) -> str {
+    let server = status >= 500
+    match api {
+        .OpenAi => {
+            let kind: str = if server { "server_error" } else { "invalid_request_error" }
+            "{\"error\":{\"message\":${quote(message)},\"type\":\"$kind\",\"param\":null,\"code\":null}}"
+        }
+        .Anthropic => {
+            let kind: str = if status == 404 { "not_found_error" } else if status == 503 { "overloaded_error" } else if status == 403 { "permission_error" } else if server { "api_error" } else { "invalid_request_error" }
+            "{\"type\":\"error\",\"error\":{\"type\":\"$kind\",\"message\":${quote(message)}}}"
+        }
+    }
+}

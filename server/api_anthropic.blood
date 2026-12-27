@@ -1,0 +1,196 @@
+/// Anthropic `/v1/messages` and `/v1/messages/count_tokens`: JSON in, events or one object out.
+namespace llama_blood_server
+
+/// Checks a request body and builds its prompt. `count` is for `count_tokens`, which needs no `max_tokens`.
+pub fn anthropic_ask(h: Host, v: std.json.Value, clock: u64, count: bool) -> Ask fails { Refused } {
+    let msgs: Vec<bcpp.ChatMsg> = []
+    if field(v, "system") is .Some(s) { msgs.push(bcpp.ChatMsg { role: bcpp.ChatRole.System, text: text_of(s)? }) }
+    let .Some(list) = field(v, "messages") else { fail bad("messages is missing") }
+    if !list.is_array() || list.len() == 0 { fail bad("messages must be a list with at least one message") }
+    for i in 0u64..list.len() {
+        let .Some(m) = list.at_view(i) else { break }
+        anthropic_message(h, m, mut msgs)?
+    }
+    let off = false
+    if field(v, "tool_choice") is .Some(c) {
+        if field(c, "type") is .Some(t) { off = t.as_str() is .Some("none") }
+    }
+    let tools: Vec<std.json.Value> = []
+    let names: Vec<str> = []
+    if field(v, "tools") is .Some(ts) {
+        if !ts.is_array() { fail bad("tools must be a list") }
+        for i in 0u64..ts.len() {
+            let .Some(t) = ts.at_view(i) else { break }
+            let name = need_str(t, "name")?
+            let .Some(schema) = field(t, "input_schema") else { fail bad("tool $name has no input_schema, and server tools are not supported") }
+            if off { continue }
+            tools.push(openai_tool(name, field(t, "description"), schema))
+            names.push(name)
+        }
+    }
+    let max = opt_count(v, "max_tokens")?
+    if max == 0 && !count { fail bad("max_tokens is missing") }
+    Ask {
+        prompt: build_prompt(h, msgs, tools, h.no_think)?,
+        max_tokens: max,
+        sp: sampling(v, clock, sampling_defaults(h))?,
+        stops: stop_list(v, "stop_sequences")?,
+        stream: opt_bool(v, "stream")?,
+        usage: false,
+        tools: tool_style(h.style, tools.len()),
+        names: names,
+        enable_thinking: !h.no_think,
+    }
+}
+
+/// The OpenAI form of a tool, which is what the chat templates print.
+priv fn openai_tool(name: str, description: Option<std.json.Value>, schema: std.json.Value) -> std.json.Value {
+    let f = std.json.ObjectBuilder { keys: std.buf.new(), values: std.buf.new() }
+    f.push("name", std.json.Value.Str(name.clone()))
+    if description is .Some(d) { f.push("description", d) }
+    f.push("parameters", schema)
+    let t = std.json.ObjectBuilder { keys: std.buf.new(), values: std.buf.new() }
+    t.push("type", std.json.Value.Str("function"))
+    t.push("function", (move f).finish())
+    (move t).finish()
+}
+
+/// One message can hold text, tool calls, and tool results. Results come before the text that follows them.
+priv fn anthropic_message(h: Host, m: std.json.Value, mut msgs: Vec<bcpp.ChatMsg>) fails { Refused } {
+    let role = need_str(m, "role")?
+    let who = match role {
+        "user" => bcpp.ChatRole.User
+        "assistant" => bcpp.ChatRole.Assistant
+        "system" => bcpp.ChatRole.System
+        _ => fail bad("unknown message role $role")
+    }
+    let .Some(content) = field(m, "content") else { fail bad("content is missing") }
+    let text: str = ""
+    let calls: Vec<bcpp.ChatCall> = []
+    let had = true
+    if content.is_array() {
+        had = false
+        for i in 0u64..content.len() {
+            let .Some(p) = content.at_view(i) else { break }
+            let kind = need_str(p, "type")?
+            match kind {
+                "text" => {
+                    if had { text.push("\n") }
+                    text.push(need_str(p, "text")?)
+                    had = true
+                }
+                "tool_use" => {
+                    let .Some(input) = field(p, "input") else { fail bad("tool_use has no input") }
+                    calls.push(bcpp.ChatCall { name: need_str(p, "name")?, args: json_text(input, 0) })
+                }
+                "tool_result" => {
+                    let result: str = ""
+                    if field(p, "content") is .Some(c) { result = text_of(c)? }
+                    msgs.push(bcpp.ChatMsg { role: bcpp.ChatRole.Tool, text: result })
+                }
+                "thinking" | "redacted_thinking" => {}
+                _ => fail bad("content of type $kind is not supported, only text, tool_use, and tool_result")
+            }
+        }
+    } else {
+        text = text_of(content)?
+    }
+    if who == bcpp.ChatRole.Assistant { text = old_reply(h, text) }
+    if had || !calls.is_empty() { msgs.push(bcpp.ChatMsg { role: who, text: text, calls: calls }) }
+}
+
+priv fn anthropic_event(mut r: Reply, kind: str, rest: str) {
+    r.out.push_str("event: $kind\ndata: {\"type\":\"$kind\"$rest}\n\n")
+}
+
+priv fn anthropic_begin(mut r: Reply) {
+    let m = "{\"id\":\"msg_${r.tag}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":${quote(r.model)},\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":${r.prompt_tokens},\"output_tokens\":0}}"
+    anthropic_event(mut r, "message_start", ",\"message\":$m")
+}
+
+priv fn anthropic_open(mut r: Reply, block: str) {
+    let i = r.blocks
+    anthropic_event(mut r, "content_block_start", ",\"index\":$i,\"content_block\":$block")
+    r.blocks += 1
+    r.open = true
+}
+
+priv fn anthropic_delta(mut r: Reply, delta: str) {
+    let i = r.blocks - 1
+    anthropic_event(mut r, "content_block_delta", ",\"index\":$i,\"delta\":$delta")
+}
+
+priv fn anthropic_close(mut r: Reply) {
+    if !r.open { return }
+    let i = r.blocks - 1
+    anthropic_event(mut r, "content_block_stop", ",\"index\":$i")
+    r.open = false
+    r.topen = false
+}
+
+priv fn anthropic_close_think(mut r: Reply) {
+    if !r.topen { return }
+    let i = r.blocks - 1
+    anthropic_event(mut r, "content_block_stop", ",\"index\":$i")
+    r.open = false
+    r.topen = false
+}
+
+priv fn anthropic_think(mut r: Reply, s: str) {
+    if r.open && !r.topen { anthropic_close(mut r) }
+    if !r.topen {
+        anthropic_open(mut r, "{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}")
+        r.topen = true
+    }
+    anthropic_delta(mut r, "{\"type\":\"thinking_delta\",\"thinking\":${quote(s)}}")
+}
+
+priv fn anthropic_text(mut r: Reply, s: str) {
+    anthropic_close_think(mut r)
+    if !r.open { anthropic_open(mut r, "{\"type\":\"text\",\"text\":\"\"}") }
+    anthropic_delta(mut r, "{\"type\":\"text_delta\",\"text\":${quote(s)}}")
+}
+
+priv fn anthropic_call(mut r: Reply, c: Call) {
+    anthropic_close_think(mut r)
+    anthropic_close(mut r)
+    anthropic_open(mut r, "{\"type\":\"tool_use\",\"id\":\"${c.id}\",\"name\":${quote(c.name)},\"input\":{}}")
+    anthropic_delta(mut r, "{\"type\":\"input_json_delta\",\"partial_json\":${quote(c.args)}}")
+    anthropic_close(mut r)
+}
+
+priv fn anthropic_end(mut r: Reply, why: Finish) {
+    let seq: str = "null"
+    let reason: str = match why {
+        .Stop => if r.n_calls > 0 { "tool_use" } else { "end_turn" }
+        .Length => "max_tokens"
+        .StopString(s) => {
+            seq = quote(s)
+            "stop_sequence"
+        }
+        .Error(message) => {
+            let e = error_json(Api.Anthropic, 500, message)
+            r.out.push_str(if r.stream { "event: error\ndata: $e\n\n" } else { e })
+            return
+        }
+    }
+    if r.stream {
+        anthropic_close_think(mut r)
+        anthropic_close(mut r)
+        let made = r.made
+        anthropic_event(mut r, "message_delta", ",\"delta\":{\"stop_reason\":\"$reason\",\"stop_sequence\":$seq},\"usage\":{\"output_tokens\":$made}")
+        anthropic_event(mut r, "message_stop", "")
+        return
+    }
+    let blocks: str = ""
+    if !r.thinking.is_empty() { blocks.push("{\"type\":\"thinking\",\"thinking\":${quote(r.thinking)},\"signature\":\"\"}") }
+    if !r.text.is_empty() {
+        if !blocks.is_empty() { blocks.push(",") }
+        blocks.push("{\"type\":\"text\",\"text\":${quote(r.text)}}")
+    }
+    for c in r.calls {
+        if !blocks.is_empty() { blocks.push(",") }
+        blocks.push("{\"type\":\"tool_use\",\"id\":\"${c.id}\",\"name\":${quote(c.name)},\"input\":${c.args}}")
+    }
+    r.out.push_str("{\"id\":\"msg_${r.tag}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":${quote(r.model)},\"content\":[$blocks],\"stop_reason\":\"$reason\",\"stop_sequence\":$seq,\"usage\":{\"input_tokens\":${r.prompt_tokens},\"output_tokens\":${r.made}}}")
+}

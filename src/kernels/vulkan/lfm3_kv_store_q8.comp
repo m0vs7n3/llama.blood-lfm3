@@ -1,0 +1,121 @@
+#version 450
+// Q8_0 KV store for LFM3 (D = 128): rope K, then quantize K and V per head/row to
+// 1 f32 scale + 128 int8 = 33 u32 words (132 B vs 256 B fp16).
+// Bindings: 0=k 1=v 2=kc 3=vc 4=inv_freq 5=positions 6=row_base
+// Params: p[0]=n p[1]=kv_heads p[2]=D(128) p[3]=head_stride (elements = cap*D)
+layout(push_constant, std430) uniform PC { uint c[5]; uint p[10]; uint o[8]; } pc;
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set=0, binding=0) readonly buffer B0 { uint w[]; } b0;
+layout(std430, set=0, binding=1) readonly buffer B1 { uint w[]; } b1;
+layout(std430, set=0, binding=2) buffer B2 { uint w[]; } b2;
+layout(std430, set=0, binding=3) buffer B3 { uint w[]; } b3;
+layout(std430, set=0, binding=4) readonly buffer B4 { float x[]; } b4;
+layout(std430, set=0, binding=5) readonly buffer B5 { uint w[]; } b5;
+layout(std430, set=0, binding=6) readonly buffer B6 { uint w[]; } b6;
+
+float g_cq = uintBitsToFloat(0x3f22f983u);
+float g_c1 = uintBitsToFloat(0xbfc90fd8u);
+float g_c2 = uintBitsToFloat(0xb4a8885au);
+float g_c3 = uintBitsToFloat(0xa7c234c4u);
+float g_cp1 = uintBitsToFloat(0x37cc730bu);
+float g_cp2 = uintBitsToFloat(0xbab6036eu);
+float g_cp3 = uintBitsToFloat(0x3d2aaa9eu);
+float g_cp4 = uintBitsToFloat(0xbf000000u);
+float g_cp5 = uintBitsToFloat(0x3f800000u);
+float g_sp1 = uintBitsToFloat(0x363e9ddeu);
+float g_sp2 = uintBitsToFloat(0xb95035ddu);
+float g_sp3 = uintBitsToFloat(0x3c0888cdu);
+float g_sp4 = uintBitsToFloat(0xbe2aaaabu);
+vec2 np_cos_sin(float x) {
+  precise float q = roundEven(x * g_cq);
+  precise float r = fma(q, g_c1, x);
+  r = fma(q, g_c2, r);
+  r = fma(q, g_c3, r);
+  precise float r2 = r * r;
+  precise float cp = fma(g_cp1, r2, g_cp2);
+  cp = fma(cp, r2, g_cp3);
+  cp = fma(cp, r2, g_cp4);
+  cp = fma(cp, r2, g_cp5);
+  precise float sp = fma(g_sp1, r2, g_sp2);
+  sp = fma(sp, r2, g_sp3);
+  sp = fma(sp, r2, g_sp4);
+  sp = sp * r2;
+  sp = fma(sp, r, r);
+  int iq = int(q), ic = iq + 1;
+  float s = (iq & 1) == 0 ? sp : cp;
+  float c = (ic & 1) == 0 ? sp : cp;
+  if ((iq & 2) == 2) s = -s;
+  if ((ic & 2) == 2) c = -c;
+  return vec2(c, s);
+}
+vec2 rot_pair(float a, float b, float f, uint pos) {
+  vec2 cs = np_cos_sin(float(pos) * f);
+  precise float x = a * cs.x - b * cs.y;
+  precise float y = a * cs.y + b * cs.x;
+  return vec2(x, y);
+}
+
+shared float sk[128];
+shared float sv[128];
+shared float rk[128];
+shared float rv[128];
+
+void main() {
+    uint g = gl_WorkGroupID.x;
+    uint row = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint n = pc.p[0], G = pc.p[1], D = pc.p[2], head_stride = pc.p[3];
+    if (g >= G || row >= n || D != 128u || tid >= 128u) return;
+    uint ko = pc.o[0] >> 2, vo = pc.o[1] >> 2;
+    uint kco = pc.o[2] >> 2, vco = pc.o[3] >> 2;
+    uint invo = pc.o[4] >> 2, po = pc.o[5] >> 2, rbo = pc.o[6] >> 2;
+    uint src = (row * G + g) * 128u + tid;
+    float rawk = uintBitsToFloat(b0.w[ko + src]);
+    float rawv = uintBitsToFloat(b1.w[vo + src]);
+    uint pos = b5.w[po + row];
+    uint base = b6.w[rbo + row];
+    sk[tid] = rawk;
+    sv[tid] = rawv;
+    barrier();
+    // Split-layout rope: pair is (d, d+64) with factor inv_freq[d % 64].
+    uint d2 = tid & 63u;
+    float f = b4.x[invo + d2];
+    vec2 rp = rot_pair(sk[d2], sk[d2 + 64u], f, pos);
+    float krot = tid < 64u ? rp.x : rp.y;
+    barrier();
+    sk[tid] = krot;
+    rk[tid] = abs(krot);
+    rv[tid] = abs(rawv);
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            rk[tid] = max(rk[tid], rk[tid + s]);
+            rv[tid] = max(rv[tid], rv[tid + s]);
+        }
+        barrier();
+    }
+    float kscale = rk[0] > 0.0 ? (rk[0] / 127.0) : 0.0;
+    float vscale = rv[0] > 0.0 ? (rv[0] / 127.0) : 0.0;
+    float kinv = kscale > 0.0 ? (1.0 / kscale) : 0.0;
+    float vinv = vscale > 0.0 ? (1.0 / vscale) : 0.0;
+    uint cap = head_stride >> 7u;
+    uint slot = base >> 7u;
+    uint dst = (g * cap + slot) * 33u;
+    if (tid == 0u) {
+        b2.w[kco + dst] = floatBitsToUint(kscale);
+        b3.w[vco + dst] = floatBitsToUint(vscale);
+    }
+    if (tid < 32u) {
+        uint kp = 0u, vp = 0u;
+        for (uint c = 0u; c < 4u; c++) {
+            float kv = clamp(round(sk[tid * 4u + c] * kinv), -127.0, 127.0);
+            float vv = clamp(round(sv[tid * 4u + c] * vinv), -127.0, 127.0);
+            uint kb = uint(int(kv)) & 0xFFu;
+            uint vb = uint(int(vv)) & 0xFFu;
+            kp |= kb << (c * 8u);
+            vp |= vb << (c * 8u);
+        }
+        b2.w[kco + dst + 1u + tid] = kp;
+        b3.w[vco + dst + 1u + tid] = vp;
+    }
+}

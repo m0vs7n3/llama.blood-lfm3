@@ -1,0 +1,98 @@
+#version 450
+layout(push_constant, std430) uniform PC { uint c[5]; uint p[10]; uint o[8]; } pc;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set=0, binding=0) readonly buffer B0 { float x[]; } b0;
+layout(std430, set=0, binding=1) readonly buffer B1 { float x[]; } b1;
+layout(std430, set=0, binding=2) readonly buffer B2 { float x[]; } b2;
+layout(std430, set=0, binding=3) readonly buffer B3 { uint x[]; } b3;
+layout(std430, set=0, binding=4) writeonly buffer B4 { float x[]; } b4;
+
+shared float qs[128];
+shared float scores[256];
+shared float wts[256];
+shared float red[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint gid = gl_WorkGroupID.x;
+    uint rows = pc.p[0], H = pc.p[1], G = pc.p[2], D = pc.p[3];
+    uint mode = pc.p[4], window = pc.p[5];
+    float scale = uintBitsToFloat(pc.p[6]);
+    if (gid >= rows * H || D > 128u) return;
+    uint row = gid / H, h = gid % H;
+    uint r = H / G, g = h / r;
+    uint qi = (pc.o[0] >> 2) + (row * H + h) * D;
+    uint ko = (pc.o[1] >> 2), vo = (pc.o[2] >> 2);
+    uint so = (pc.o[3] >> 2);
+    if (tid < D) qs[tid] = b0.x[qi + tid];
+    barrier();
+    uint start = 0u, end = rows;
+    if (mode == 1u) {
+        start = (row + 1u > window) ? (row + 1u - window) : 0u;
+        end = row + 1u;
+    } else if (mode != 0u) {
+        return;
+    }
+    uint total = end > start ? end - start : 0u;
+    uint qscope = b3.x[so + row];
+    float m = -3.402823466e38;
+    float z = 0.0;
+    float outv = 0.0;
+    for (uint base = 0u; base < total; base += 256u) {
+        uint idx = base + tid;
+        float sc = -3.402823466e38;
+        bool valid = false;
+        uint j = 0u;
+        if (idx < total) {
+            j = start + idx;
+            valid = true;
+            if (mode == 0u) {
+                uint ks = b3.x[so + j];
+                valid = (qscope == 0u) || (ks == 0u) || (qscope == ks);
+            }
+            if (valid) {
+                uint kp = ko + (j * G + g) * D;
+                float dot = 0.0;
+                for (uint c = 0u; c < D; c++) dot += qs[c] * b1.x[kp + c];
+                sc = dot * scale;
+            }
+        }
+        scores[tid] = sc;
+        red[tid] = sc;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1u) {
+            if (tid < s) red[tid] = max(red[tid], red[tid + s]);
+            barrier();
+        }
+        float cmax = red[0];
+        barrier();
+        float nm = max(m, cmax);
+        float alpha = z > 0.0 ? exp(m - nm) : 0.0;
+        float w = (idx < total && valid) ? exp(sc - nm) : 0.0;
+        wts[tid] = w;
+        red[tid] = w;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1u) {
+            if (tid < s) red[tid] += red[tid + s];
+            barrier();
+        }
+        float csum = red[0];
+        barrier();
+        z = z * alpha + csum;
+        if (tid < D) {
+            float add = 0.0;
+            for (uint t = 0u; t < 256u; t++) {
+                uint k = base + t;
+                if (k < total && wts[t] > 0.0) {
+                    uint jj = start + k;
+                    uint vp = vo + (jj * G + g) * D;
+                    add += wts[t] * b2.x[vp + tid];
+                }
+            }
+            outv = outv * alpha + add;
+        }
+        m = nm;
+        barrier();
+    }
+    if (tid < D) b4.x[(pc.o[4] >> 2) + (row * H + h) * D + tid] = z > 0.0 ? outv / z : 0.0;
+}

@@ -1,0 +1,256 @@
+namespace llama_blood_server
+
+priv const KM1: str = "models/l32-1b-q4_0.gguf"
+/// The 1B: 16 layers, 8 KV heads, head size 64.
+priv const S1: KvShape = KvShape { layers: 16, kv_heads: 8, head_dim: 64 }
+
+priv fn ids(n: u64, seed: u32) -> Vec<u32> {
+    let out: Vec<u32> = [128000u32]
+    for i in 1u64..n { out.push(1000 + ((i.to_u32() + seed) * 7919) % 20000) }
+    out
+}
+
+priv fn id_of(x: u8) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    out[0] = x
+    out
+}
+
+priv fn mode_of(path: str) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.stat(path)?.mode & 511u16 }
+
+priv fn exported_bytes(g: bcpp.Gpu, gr: bcpp.Graph, at: u32) -> Vec<u8> needs { bcpp.GpuSys } fails { bcpp.GpuError } {
+    let len = gr.kv_bytes(KV_BLOCK)
+    let b = g.buffer(len)?
+    defer b.release()
+    gr.export_block(at, KV_BLOCK, b)?
+    let out: Vec<u8> = Vec.filled(len, 0u8)
+    b.read(0, mut out)?
+    out
+}
+
+priv fn bad_reason(r: KvLoad) -> str {
+    match r {
+        .Bad(why) => why.clone()
+        .Hit => "hit"
+        .Miss => "miss"
+        .Fault(why) => "fault: $why"
+    }
+}
+
+test "block keys chain over the model and every earlier token" {
+    let a = ids(600, 0)
+    let keys = kv_chain(id_of(1), a)
+    assert keys.len() == 2
+    assert kv_chain(id_of(1), a) == keys
+    assert keys[0] == kv_key(id_of(1), a[0..256]) && keys[1] == kv_key(keys[0], a[256..512])
+    // A change in block 2 keeps block 1 and changes block 2.
+    let b = a.clone()
+    b[300] = b[300] + 1
+    let kb = kv_chain(id_of(1), b)
+    assert kb[0] == keys[0] && kb[1] != keys[1]
+    // A change in block 1 changes every later key too.
+    let c = a.clone()
+    c[5] = c[5] + 1
+    let kc = kv_chain(id_of(1), c)
+    assert kc[0] != keys[0] && kc[1] != keys[1]
+    // Another model shares nothing.
+    let kd = kv_chain(id_of(2), a)
+    assert kd[0] != keys[0] && kd[1] != keys[1]
+    assert kv_chain(id_of(1), a[0..255]).is_empty()
+}
+
+test "model ids differ by file digest, length, and cache version" {
+    let base = kv_model_id(id_of(1), 100, KV_VERSION)
+    assert base == kv_model_id(id_of(1), 100, KV_VERSION)
+    assert base != kv_model_id(id_of(2), 100, KV_VERSION)
+    assert base != kv_model_id(id_of(1), 101, KV_VERSION)
+    assert base != kv_model_id(id_of(1), 100, KV_VERSION + 1)
+}
+
+test "a header check refuses a wrong magic, version, shape, key, or padding" {
+    let data: Vec<u8> = [7u8, 8, 9]
+    let h = kv_header(S1, id_of(1), KV_VERSION, data)
+    assert h.len() == KV_HEADER
+    let want = kv_head(S1, id_of(1), KV_VERSION)
+    assert kv_check_head(want, h) is .None
+    assert kv_check_data(h, data) is .None
+    assert kv_check_head(kv_head(S1, id_of(2), KV_VERSION), h) == .Some("wrong key")
+    assert kv_check_head(kv_head(S1, id_of(1), KV_VERSION + 1), h) == .Some("wrong version")
+    assert kv_check_head(kv_head(KvShape { layers: 16, kv_heads: 8, head_dim: 128 }, id_of(1), KV_VERSION), h) == .Some("wrong shape")
+    let m = h.clone()
+    m[0] = 88u8
+    assert kv_check_head(want, m) == .Some("wrong magic")
+    let p = h.clone()
+    p[127] = 1u8
+    assert kv_check_head(want, p) == .Some("bad padding")
+    assert kv_check_head(want, h.view_of()[0..64]) == .Some("short header")
+}
+
+test "the digest covers the key and the data" {
+    let data: Vec<u8> = [7u8, 8, 9]
+    let h = kv_header(S1, id_of(1), KV_VERSION, data)
+    let flip = data.clone()
+    flip[1] = 0u8
+    assert kv_check_data(h, flip) == .Some("bad digest")
+    let d = h.clone()
+    d[70] = d[70] ^ 1u8
+    assert kv_check_data(d, data) == .Some("bad digest")
+    // A file moved under another key, with the key in its header edited to match, still fails.
+    let moved = h.clone()
+    moved[32] = 2u8
+    assert kv_check_head(kv_head(S1, id_of(2), KV_VERSION), moved) is .None
+    assert kv_check_data(moved, data) == .Some("bad digest")
+    // A wrong version with a fresh digest is refused by the header check alone.
+    let v2 = kv_header(S1, id_of(1), KV_VERSION + 1, data)
+    assert kv_check_data(v2, data) is .None
+    assert kv_check_head(kv_head(S1, id_of(1), KV_VERSION), v2) == .Some("wrong version")
+}
+
+test "a save must leave the reserve free" {
+    assert kv_room(30, 10, 20)
+    assert !kv_room(29, 10, 20)
+    assert !kv_room(5, 10, 0)
+    assert kv_room(10, 10, 0)
+    assert S1.payload() == 8_388_608 && S1.file_len() == 8_388_736
+}
+
+test "a saved block loads back byte for byte with private modes" {
+    provide { bcpp.GpuSys, std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("lbkv")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("cache")?
+        let g = bcpp.Gpu.open()?
+        let m = bcpp.Model.open(g, KM1)?
+        let toks = ids(300, 0)
+        let a = bcpp.Graph.open(g, m, 512, 8, 1)?
+        a.prefill(toks)?
+        let st = KvStore.open(g, dir, 1_000_000_000, 0, id_of(1), S1)?
+        assert st.on() && st.file_count() == 0
+        let keys = kv_chain(id_of(1), toks)
+        assert st.save(a, 0, keys[0]) is .Saved
+        assert st.save(a, 0, keys[0]) is .Had
+        let path = st.path_of(keys[0])
+        assert std.sys.Fs.stat(path)?.len == S1.file_len()
+        assert mode_of(path)? == 384u16
+        assert mode_of(dir)? == 448u16
+        assert mode_of(std.path.parent(path)?)? == 448u16
+        let b = bcpp.Graph.open(g, m, 512, 8, 1)?
+        assert st.load(mut b, 0, keys[0]) is .Hit
+        assert b.prefix_len == 256
+        assert exported_bytes(g, b, 0)? == exported_bytes(g, a, 0)?
+        // A second open finds the file.
+        let again = KvStore.open(g, dir, 1_000_000_000, 0, id_of(1), S1)?
+        assert again.file_count() == 1 && again.bytes() == S1.file_len()
+        // Off by default.
+        assert !KvStore.off().on()
+    }
+}
+
+test "a truncated, flipped, swapped, wrong-model, or wrong-version file is deleted and not loaded" {
+    provide { bcpp.GpuSys, std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("lbkv")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("cache")?
+        let g = bcpp.Gpu.open()?
+        let m = bcpp.Model.open(g, KM1)?
+        let toks = ids(600, 0)
+        let a = bcpp.Graph.open(g, m, 1024, 8, 1)?
+        a.prefill(toks)?
+        let st = KvStore.open(g, dir, 1_000_000_000, 0, id_of(1), S1)?
+        let keys = kv_chain(id_of(1), toks)
+        assert st.save(a, 0, keys[0]) is .Saved
+        assert st.save(a, 1, keys[1]) is .Saved
+        let p0 = st.path_of(keys[0])
+        let p1 = st.path_of(keys[1])
+        let good0 = std.sys.Fs.read(p0)?
+        let good1 = std.sys.Fs.read(p1)?
+        let b = bcpp.Graph.open(g, m, 1024, 8, 1)?
+
+        // Truncated.
+        std.sys.Fs.write(p0, good0.view_of()[0..good0.len() - 1].to_vec())?
+        assert bad_reason(st.load(mut b, 0, keys[0])) == "wrong length"
+        assert !std.sys.Fs.exists(p0)? && b.prefix_len == 0
+        // One flipped byte in the data.
+        let flip = good0.clone()
+        flip[good0.len() / 2] = flip[good0.len() / 2] ^ 16u8
+        std.sys.Fs.write(p0, flip)?
+        assert bad_reason(st.load(mut b, 0, keys[0])) == "bad digest"
+        assert !std.sys.Fs.exists(p0)? && b.prefix_len == 0
+        // Block 2's file under block 1's name.
+        std.sys.Fs.write(p0, good1)?
+        assert bad_reason(st.load(mut b, 0, keys[0])) == "wrong key"
+        assert !std.sys.Fs.exists(p0)? && b.prefix_len == 0
+        // A wrong version, with a digest that matches it.
+        let file_v2 = kv_header(S1, keys[0], KV_VERSION + 1, good0.view_of()[KV_HEADER..good0.len()])
+        for x in good0.view_of()[KV_HEADER..good0.len()] { file_v2.push(x) }
+        std.sys.Fs.write(p0, file_v2)?
+        assert bad_reason(st.load(mut b, 0, keys[0])) == "wrong version"
+        assert !std.sys.Fs.exists(p0)?
+        // Another model never looks at these files, and refuses one moved under its key.
+        std.sys.Fs.write(p0, good0)?
+        let other = KvStore.open(g, dir, 1_000_000_000, 0, id_of(2), S1)?
+        let ok = kv_chain(id_of(2), toks)
+        assert other.load(mut b, 0, ok[0]) is .Miss
+        let po = other.path_of(ok[0])
+        std.sys.Fs.make_dir_all(std.path.parent(po)?)?
+        std.sys.Fs.write(po, good0)?
+        assert bad_reason(other.load(mut b, 0, ok[0])) == "wrong key"
+        // The good file still loads, then block 2 on top of it.
+        assert st.load(mut b, 0, keys[0]) is .Hit
+        assert st.load(mut b, 1, keys[1]) is .Hit
+        assert b.prefix_len == 512
+        assert exported_bytes(g, b, 256)? == exported_bytes(g, a, 256)?
+    }
+}
+
+test "the least recently used file goes first and the disk reserve stops saves" {
+    provide { bcpp.GpuSys, std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("lbkv")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("cache")?
+        let g = bcpp.Gpu.open()?
+        let m = bcpp.Model.open(g, KM1)?
+        let toks = ids(800, 0)
+        let a = bcpp.Graph.open(g, m, 1024, 8, 1)?
+        a.prefill(toks)?
+        let keys = kv_chain(id_of(1), toks)
+        assert keys.len() == 3
+        // Room for two files.
+        let st = KvStore.open(g, dir, 2 * S1.file_len(), 0, id_of(1), S1)?
+        assert st.save(a, 0, keys[0]) is .Saved
+        assert st.save(a, 1, keys[1]) is .Saved
+        let b = bcpp.Graph.open(g, m, 1024, 8, 1)?
+        assert st.load(mut b, 0, keys[0]) is .Hit
+        assert st.save(a, 2, keys[2]) is .Saved
+        assert std.sys.Fs.exists(st.path_of(keys[0]))?
+        assert !std.sys.Fs.exists(st.path_of(keys[1]))?
+        assert std.sys.Fs.exists(st.path_of(keys[2]))?
+        assert st.file_count() == 2 && st.bytes() == 2 * S1.file_len()
+        // A cache smaller than one file, and a disk that would drop under the reserve, save nothing.
+        let tiny = KvStore.open(g, dir, S1.file_len() - 1, 0, id_of(3), S1)?
+        assert tiny.save(a, 0, kv_chain(id_of(3), toks)[0]) is .NoRoom
+        let full = KvStore.open(g, dir, 1_000_000_000, std.u64.MAX, id_of(3), S1)?
+        assert full.save(a, 0, kv_chain(id_of(3), toks)[0]) is .NoRoom
+        assert !std.sys.Fs.exists(full.path_of(kv_chain(id_of(3), toks)[0]))?
+    }
+}
+
+test "eviction ignores non-canonical kv files in the cache directory" {
+    provide { bcpp.GpuSys, std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("lbkv")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("cache")?
+        std.sys.Fs.make_dir_all("$dir/db")?
+        let foreign = "$dir/db/settings.kv"
+        std.sys.Fs.write(foreign, std.bytes.of_str("keep me"))?
+        let g = bcpp.Gpu.open()?
+        let m = bcpp.Model.open(g, KM1)?
+        let toks = ids(300, 0)
+        let a = bcpp.Graph.open(g, m, 512, 8, 1)?
+        a.prefill(toks)?
+        let st = KvStore.open(g, dir, S1.file_len(), 0, id_of(1), S1)?
+        assert st.file_count() == 0 && st.bytes() == 0
+        assert st.save(a, 0, kv_chain(id_of(1), toks)[0]) is .Saved
+        assert std.sys.Fs.exists(foreign)?
+    }
+}

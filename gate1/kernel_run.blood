@@ -1,0 +1,157 @@
+/// `gate1_run kernel NAME DIR`: runs one weight kernel on the inputs that `tests/kernel_cases_v2.py`
+/// wrote to DIR. NAME is mul_mm_dec, mul_mm_pre, embed, mm-pre-q4_0, or one of the Qwen3 kernels of
+/// `run_qwen`. mm-pre-q4_0 is mul_mm_pre for Q4_0 alone: it opens one pipeline, where MatmulPrePipes
+/// opens all seven, so it runs on a GPU that has only this kernel.
+///
+/// DIR/params.bin holds little-endian u32 words: B (rows), H, G, D for the Shape, the weight's
+/// byte offset, ggml type, n_in, n_out, row_bytes, and n. The weight is in DIR/weight.bin.
+/// The output buffer starts as quiet NaN, so a value the kernel never wrote fails the check.
+namespace gate1
+
+priv fn load(g: bcpp.Gpu, path: str) -> bcpp.At needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
+    let bytes = read_bytes(path)?
+    let b = g.buffer(bytes.len())?
+    b.write(0, bytes)?
+    bcpp.At { buf: b, off: 0 }
+}
+
+priv fn finish(e: bcpp.Enc) needs { bcpp.GpuSys } fails { bcpp.GpuError } {
+    e.submit()?
+    let _ = e.wait()?
+}
+
+priv fn dump(b: bcpp.Buf, len: u64, path: str) needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
+    let bytes: Vec<u8> = Vec.filled(len, 0u8)
+    b.read(0, mut bytes)?
+    put(path, bytes)?
+}
+
+/// The Qwen3 kernels. DIR/params.bin holds u32 words: n, H, G, D, then what NAME needs.
+///   rope_q_split    q.bin f32 [n, H, D], inv_freq.bin, pos.bin -> out.bin
+///   kv_store_split  words 4 to 6: head_stride, layer offset in bytes, cache bytes. k.bin and v.bin
+///                   f32 [n, G, D], kc.bin and vc.bin half, inv_freq.bin, pos.bin, row_base.bin
+///                   -> kc_out.bin and vc_out.bin, the whole caches
+///   rms_norm_heads  word 4: eps bits. q.bin f32 [n, H, D], w.bin f32 [D] -> out.bin, normed in place
+///                   as n * H rows of width D
+priv fn run_qwen(name: str, dir: str) needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
+    let w = words(read_bytes("$dir/params.bin")?)
+    if w.len() != 7 { fail bcpp.GpuError { message: "$dir/params.bin has ${w.len()} words, want 7" } }
+    let g = bcpp.Gpu.open()?
+    let n = w[0]
+    let s = bcpp.Shape { rows: 1, heads: w[1], kv_heads: w[2], head_dim: w[3], chunk: bcpp.PREFIX_CHUNK }
+    let p = bcpp.OpsPipes.open(g, s)?.split_rope()
+    let len = n.to_u64() * s.heads.to_u64() * s.head_dim.to_u64() * 4
+    if name == "rms_norm_heads" {
+        let q = load(g, "$dir/q.bin")?
+        let weight = load(g, "$dir/w.bin")?
+        let e = g.begin()?
+        p.enc_rms_norm(e, q, weight, q, n * s.heads, s.head_dim, std.f32.from_bits(w[4]))?
+        finish(e)?
+        dump(q.buf, len, "$dir/out.bin")?
+        return
+    }
+    let inv = load(g, "$dir/inv_freq.bin")?
+    let pos = load(g, "$dir/pos.bin")?
+    if name == "rope_q_split" {
+        let q = load(g, "$dir/q.bin")?
+        let nans: Vec<u8> = []
+        for _i in 0u64..(len / 4) { nans.push_u32_le(0x7FC00000u32) }
+        let out = bcpp.At { buf: g.buffer(len)?, off: 0 }
+        out.buf.write(0, nans)?
+        let e = g.begin()?
+        p.enc_rope_q(e, s, q, out, inv, pos, n)?
+        finish(e)?
+        dump(out.buf, len, "$dir/out.bin")?
+        return
+    }
+    let k = load(g, "$dir/k.bin")?
+    let v = load(g, "$dir/v.bin")?
+    let kc = load(g, "$dir/kc.bin")?
+    let vc = load(g, "$dir/vc.bin")?
+    let base = load(g, "$dir/row_base.bin")?
+    let off = w[5].to_u64()
+    let e = g.begin()?
+    p.enc_kv_store(e, s, k, v, bcpp.At { buf: kc.buf, off: off }, bcpp.At { buf: vc.buf, off: off }, inv, pos, base, n, w[4])?
+    finish(e)?
+    dump(kc.buf, w[6].to_u64(), "$dir/kc_out.bin")?
+    dump(vc.buf, w[6].to_u64(), "$dir/vc_out.bin")?
+}
+
+pub fn run_kernel(name: str, dir: str) needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
+    if name == "rope_q_split" || name == "kv_store_split" || name == "rms_norm_heads" { return run_qwen(name, dir)? }
+    let w = words(read_bytes("$dir/params.bin")?)
+    if w.len() != 10 { fail bcpp.GpuError { message: "$dir/params.bin has ${w.len()} words, want 10" } }
+    let g = bcpp.Gpu.open()?
+    let s = bcpp.Shape { rows: w[0], heads: w[1], kv_heads: w[2], head_dim: w[3], chunk: bcpp.PREFIX_CHUNK }
+    let t = bcpp.TensorRef { off: w[4].to_u64(), ggml_type: w[5], n_in: w[6], n_out: w[7], row_bytes: w[8] }
+    let n = w[9]
+    let weight_bytes = read_bytes("$dir/weight.bin")?
+    let weight_len = weight_bytes.len()
+    let weight_buf = g.buffer(weight_len)?
+    weight_buf.write(0, weight_bytes)?
+    let weight = bcpp.At { buf: weight_buf, off: 0 }
+    let cols = if name == "embed" { t.n_in } else { t.n_out }
+    let len = n.to_u64() * cols.to_u64() * 4
+    let nans: Vec<u8> = []
+    for _i in 0u64..(len / 4) { nans.push_u32_le(0x7FC00000u32) }
+    let out = bcpp.At { buf: g.buffer(len)?, off: 0 }
+    out.buf.write(0, nans)?
+    // tokens for embed, X for the matrix products.
+    let x_bytes = read_bytes("$dir/x.bin")?
+    let x_len = x_bytes.len()
+    let x_buf = g.buffer(x_len)?
+    x_buf.write(0, x_bytes)?
+    let x = bcpp.At { buf: x_buf, off: 0 }
+    match name {
+        "mul_mm_dec" => {
+            let p = bcpp.MatmulPipes.open(g, s)?
+            let e = g.begin()?
+            p.enc(e, weight.buf, t, x, out, n)?
+            e.submit()?
+            let _ = e.wait()?
+        }
+        "mul_mm_pre" => {
+            let p = bcpp.MatmulPrePipes.open(g, s)?
+            let e = g.begin()?
+            p.enc(e, weight.buf, t, x, out, n)?
+            e.submit()?
+            let _ = e.wait()?
+        }
+        "mm-pre-q4_0" => {
+            if t.ggml_type != 2 { fail bcpp.GpuError { message: "mm-pre-q4_0 takes Q4_0 weights, got type ${t.ggml_type}" } }
+            if n == 0 || n > 512 { fail bcpp.GpuError { message: "mul_mm_pre takes 1 to 512 rows, got $n" } }
+            if t.n_in == 0 || t.n_in % 32 != 0 || t.n_out == 0 {
+                fail bcpp.GpuError { message: "unsupported weight shape ${t.n_in}x${t.n_out}" }
+            }
+            let min_row_bytes = (t.n_in.to_u64() / 32) * 18
+            if t.row_bytes.to_u64() < min_row_bytes {
+                fail bcpp.GpuError { message: "row_bytes ${t.row_bytes} smaller than Q4_0 row size $min_row_bytes" }
+            }
+            let need_w = t.off + t.n_out.to_u64() * t.row_bytes.to_u64()
+            let need_x = n.to_u64() * t.n_in.to_u64() * 4
+            if need_w > weight_len { fail bcpp.GpuError { message: "weight buffer too small: $weight_len < $need_w" } }
+            if need_x > x_len { fail bcpp.GpuError { message: "input buffer too small: $x_len < $need_x" } }
+            // The bindings and the group size of MatmulPrePipes.enc.
+            let p = g.pipeline("mul_mm_pre_q4_0", s.consts())?
+            let e = g.begin()?
+            e.pipe(p)?
+            e.buf(0, weight.buf, t.off)?
+            e.buf(1, x.buf, x.off)?
+            e.buf(2, out.buf, out.off)?
+            e.params(3, [t.n_in, t.n_out, n, t.row_bytes])?
+            e.dispatch([(t.n_out + 63) / 64, (n + 63) / 64, 1u32], [256u32, 1u32, 1u32])?
+            finish(e)?
+        }
+        "embed" => {
+            let p = bcpp.OpsPipes.open(g, s)?
+            let e = g.begin()?
+            p.enc_embed(e, weight.buf, t, x, out, n)?
+            e.submit()?
+            let _ = e.wait()?
+        }
+        _ => fail bcpp.GpuError { message: "unknown kernel $name" }
+    }
+    let bytes: Vec<u8> = Vec.filled(len, 0u8)
+    out.buf.read(0, mut bytes)?
+    put("$dir/out.bin", bytes)?
+}

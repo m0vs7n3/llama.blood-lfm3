@@ -1,0 +1,1465 @@
+/// LFM3-1.7B (and Cyber fine-tune) loader, hybrid cache graph, and greedy CLI.
+/// Layer 0 brings up the GGUF layout and exact tri-hybrid state: short-conv history, 256-token SWA
+/// rings, and growing global KV. Attention is kept on the same bc_* bridge as the Llama path.
+namespace bcpp
+
+pub const LFM3_CONV: u32 = 0
+pub const LFM3_FULL: u32 = 1
+pub const LFM3_SWA: u32 = 2
+pub const LFM3_CHUNK: u32 = 256
+
+@derive(Copy)
+pub struct Lfm3Layer {
+    pub kind: u32
+    pub cache_slot: u32
+    pub attn_norm: TensorRef
+    pub post_attn_norm: TensorRef
+    pub ffn_norm: TensorRef
+    pub post_ffn_norm: TensorRef
+    pub ffn_gate: TensorRef
+    pub ffn_up: TensorRef
+    pub ffn_down: TensorRef
+    pub attn_q: TensorRef
+    pub attn_k: TensorRef
+    pub attn_v: TensorRef
+    pub attn_output: TensorRef
+    pub attn_q_norm: TensorRef
+    pub attn_k_norm: TensorRef
+    pub attn_gate: TensorRef
+    pub conv_w: TensorRef
+    pub conv_in: TensorRef
+    pub conv_out: TensorRef
+}
+
+pub struct Lfm3Model {
+    pub config: Config
+    pub buf: Buf
+    pub file_len: u64
+    pub head: Vec<u8>
+    pub head_bytes: u64
+    pub weights: Weights
+    pub names: Vec<str>
+    pub refs: Vec<TensorRef>
+    pub layers: Vec<Lfm3Layer>
+    pub rope_base_swa: f32
+    pub sliding_window: u32
+    pub conv_k: u32
+    pub context_length: u32
+}
+
+priv fn lfm3_none() -> TensorRef { TensorRef { off: 0, ggml_type: 0, n_in: 0, n_out: 0, row_bytes: 0 } }
+
+priv fn lfm3_at(b: Buf, off: u64) -> At { At { buf: b, off: off } }
+
+priv fn lfm3_need_u32(head: [u8], key: str) -> u32 fails { GpuError } {
+    let .Some(v) = gguf.get_u32(head, key) else { fail GpuError { message: "missing GGUF key $key" } }
+    v
+}
+
+priv fn lfm3_need_f32(head: [u8], key: str) -> f32 fails { GpuError } {
+    let .Some(v) = gguf.get_f32(head, key) else { fail GpuError { message: "missing GGUF key $key" } }
+    v
+}
+
+priv fn lfm3_weight_type_ok(t: u32) -> bool { t == 1 || t == 2 || t == 3 || t == 8 || t == 12 || t == 14 || t == 30 }
+
+priv fn lfm3_type_name(t: u32) -> str {
+    match t {
+        0 => "F32"
+        1 => "F16"
+        2 => "Q4_0"
+        3 => "Q4_1"
+        8 => "Q8_0"
+        12 => "Q4_K"
+        14 => "Q6_K"
+        30 => "BF16"
+        _ => "unknown"
+    }
+}
+
+priv fn lfm3_need_tensor(index: Map<str, u64>, refs: [TensorRef], name: str) -> TensorRef fails { GpuError } {
+    let .Some(i) = index.lookup(name) else { fail GpuError { message: "missing tensor $name" } }
+    refs[i]
+}
+
+priv fn lfm3_need_weight(index: Map<str, u64>, refs: [TensorRef], name: str, want_in: u32, want_out: u32) -> TensorRef fails { GpuError } {
+    let t = lfm3_need_tensor(index, refs, name)?
+    if !lfm3_weight_type_ok(t.ggml_type) {
+        fail GpuError { message: "unsupported tensor type ${t.ggml_type} (${lfm3_type_name(t.ggml_type)}) in $name" }
+    }
+    if t.n_in != want_in || t.n_out != want_out {
+        fail GpuError { message: "unexpected shape [${t.n_in}, ${t.n_out}] for $name, want [$want_in, $want_out]" }
+    }
+    t
+}
+
+priv fn lfm3_need_vector(index: Map<str, u64>, refs: [TensorRef], name: str, want: u32) -> TensorRef fails { GpuError } {
+    let t = lfm3_need_tensor(index, refs, name)?
+    if t.ggml_type != 0 || t.n_in != want || t.n_out != 1 {
+        fail GpuError { message: "unexpected shape or type for $name, want F32 [$want, 1]" }
+    }
+    t
+}
+
+priv fn lfm3_read_u32_array(head: [u8], key: str, want: u64) -> Vec<u32> fails { GpuError } {
+    let .Some(a) = gguf.get_array_info(head, key) else { fail GpuError { message: "missing GGUF array $key" } }
+    if (a.elem_type != gguf.ValueType.Uint32 && a.elem_type != gguf.ValueType.Int32) || a.count != want {
+        fail GpuError { message: "GGUF array $key is not $want 32-bit values" }
+    }
+    let out: Vec<u32> = []
+    for i in 0u64..a.count { out.push(std.bytes.load_u32_le(head, a.data_offset + 4 * i)) }
+    out
+}
+
+priv fn lfm3_read_bool_array(head: [u8], key: str, want: u64) -> Vec<u32> fails { GpuError } {
+    let .Some(a) = gguf.get_array_info(head, key) else { fail GpuError { message: "missing GGUF array $key" } }
+    if a.elem_type != gguf.ValueType.Bool || a.count != want {
+        fail GpuError { message: "GGUF array $key is not $want bool values" }
+    }
+    let out: Vec<u32> = []
+    for i in 0u64..a.count { out.push(if head[a.data_offset + i] != 0 { 1u32 } else { 0u32 }) }
+    out
+}
+
+priv fn lfm3_per_layer_u32(head: [u8], key: str, n: u64) -> Vec<u32> fails { GpuError } {
+    if gguf.get_array_info(head, key) is .Some(_) { return lfm3_read_u32_array(head, key, n)? }
+    let v = lfm3_need_u32(head, key)?
+    let out: Vec<u32> = []
+    for _i in 0u64..n { out.push(v) }
+    out
+}
+
+priv fn lfm3_to_ref(t: gguf.TensorInfo, data_offset: u64) -> TensorRef {
+    let n_out: u64 = if t.n_dims >= 2 { t.dims[1] } else { 1u64 }
+    TensorRef {
+        off: data_offset + t.offset,
+        ggml_type: t.elem_type,
+        n_in: t.dims[0].to_u32(),
+        n_out: n_out.to_u32(),
+        row_bytes: (t.byte_len / n_out).to_u32(),
+    }
+}
+
+priv fn lfm3_needs_rope_freqs(head: [u8], arch: str, rope_base: f32) -> bool {
+    if gguf.get_str(head, "$arch.rope.scaling.type") is .Some(t) { return t != "none" }
+    for key in ["factor", "attn_factor", "original_context_length", "finetuned"] {
+        if gguf.find_kv(head, "$arch.rope.scaling.$key") is .Some(_) { return true }
+    }
+    if gguf.find_kv(head, "$arch.rope.scale_linear") is .Some(_) { return true }
+    arch == "llama" && rope_base == 500000.0f32 && (gguf.get_u32(head, "llama.context_length") ?? 0) > 8192
+}
+
+priv fn lfm3_check_no_overlaps(names: [str], starts: [u64], ends: [u64]) -> () fails { GpuError } {
+    let n = names.len()
+    for i in 0u64..n {
+        for j in (i + 1u64)..n {
+            if starts[i] < ends[j] && starts[j] < ends[i] {
+                fail GpuError { message: "overlapping tensor payloads: ${names[i]} and ${names[j]}" }
+            }
+        }
+    }
+}
+
+/// Reads an LFM3 header and validates the 24-layer hybrid layout. We accept the official and Cyber
+/// files' metadata, including the per-layer `head_count_kv` array where 0 marks a short-conv layer.
+pub fn parse_lfm3_meta(head: [u8], file_len: u64) -> Lfm3Meta fails { GpuError } {
+    let info = gguf.inspect(head, file_len)
+    if !info.is_ok() { fail GpuError { message: "invalid GGUF header: ${std.text.show(info.status)}" } }
+    let .Some(arch) = gguf.get_str(head, "general.architecture") else {
+        fail GpuError { message: "missing GGUF key general.architecture" }
+    }
+    if arch != "lfm3" { fail GpuError { message: "unsupported architecture $arch, want lfm3" } }
+
+    let names: Vec<str> = []
+    let index: Map<str, u64> = Map.new()
+    let refs: Vec<TensorRef> = []
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    let it = gguf.TensorIter.new(info)
+    while it.next(head) is .Some(t) {
+        let .Some(name) = t.name.to_str(head) else { fail GpuError { message: "tensor name is not UTF-8" } }
+        if !lfm3_weight_type_ok(t.elem_type) && t.elem_type != 0 {
+            fail GpuError { message: "unsupported tensor type ${t.elem_type} (${lfm3_type_name(t.elem_type)}) in $name" }
+        }
+        if t.n_dims == 0 || t.n_dims > 4 { fail GpuError { message: "unsupported tensor rank ${t.n_dims} in $name" } }
+        if (t.n_dims >= 3 && t.dims[2] != 1) || (t.n_dims >= 4 && t.dims[3] != 1) {
+            fail GpuError { message: "unexpected higher dimensions in $name" }
+        }
+        let start = info.data_offset + t.offset
+        let end = start + t.byte_len
+        if end < start || end > file_len { fail GpuError { message: "tensor $name extends past end of file" } }
+        if index.contains(name) { fail GpuError { message: "duplicate tensor $name" } }
+        index.insert(name.clone(), names.len())
+        names.push(name)
+        refs.push(lfm3_to_ref(t, info.data_offset))
+        starts.push(start)
+        ends.push(end)
+    }
+    if names.len() != info.tensor_count { fail GpuError { message: "tensor table ended early" } }
+
+    let n_layers = lfm3_need_u32(head, "lfm3.block_count")?
+    let n_embd = lfm3_need_u32(head, "lfm3.embedding_length")?
+    let n_ff = lfm3_need_u32(head, "lfm3.feed_forward_length")?
+    let heads = lfm3_need_u32(head, "lfm3.attention.head_count")?
+    let head_dim = lfm3_need_u32(head, "lfm3.attention.key_length")?
+    let rope_base = lfm3_need_f32(head, "lfm3.rope.freq_base")?
+    let rope_base_swa = lfm3_need_f32(head, "lfm3.rope.freq_base_swa")?
+    let sliding_window = lfm3_need_u32(head, "lfm3.attention.sliding_window")?
+    let conv_k = lfm3_need_u32(head, "lfm3.shortconv.l_cache")?
+    let context_length = lfm3_need_u32(head, "lfm3.context_length")?
+    if n_layers == 0 || n_embd == 0 || n_ff == 0 || heads == 0 || head_dim == 0 || head_dim % 2 != 0 {
+        fail GpuError { message: "invalid zero or odd LFM3 dimension in GGUF metadata" }
+    }
+    if context_length == 0 { fail GpuError { message: "invalid LFM3 context length" } }
+    let kv_counts = lfm3_per_layer_u32(head, "lfm3.attention.head_count_kv", n_layers.to_u64())?
+    let swa_flags = lfm3_read_bool_array(head, "lfm3.attention.sliding_window_pattern", n_layers.to_u64())?
+
+    let token_embd = lfm3_need_tensor(index, refs, "token_embd.weight")?
+    if !lfm3_weight_type_ok(token_embd.ggml_type) || token_embd.ggml_type == 3 {
+        fail GpuError { message: "token_embd.weight has unsupported type ${token_embd.ggml_type}" }
+    }
+    if token_embd.n_in != n_embd || token_embd.n_out == 0 {
+        fail GpuError { message: "unexpected shape [${token_embd.n_in}, ${token_embd.n_out}] for token_embd.weight" }
+    }
+    let n_vocab = token_embd.n_out
+    let none = lfm3_none()
+    let rope_freqs = if index.contains("rope_freqs.weight") || lfm3_needs_rope_freqs(head, arch, rope_base) {
+        lfm3_need_vector(index, refs, "rope_freqs.weight", head_dim / 2)?
+    } else { none }
+    let output_norm = lfm3_need_vector(index, refs, "output_norm.weight", n_embd)?
+    let output = if index.contains("output.weight") {
+        lfm3_need_weight(index, refs, "output.weight", n_embd, n_vocab)?
+    } else { token_embd }
+
+    let layers: Vec<Lfm3Layer> = []
+    let full_slot: u32 = 0
+    let swa_slot: u32 = 0
+    let kv_dim = 4u32 * head_dim
+    for l in 0u32..n_layers {
+        let p = "blk.$l."
+        let kv = kv_counts[l.to_u64()]
+        let kind = if kv == 0 { LFM3_CONV } else if swa_flags[l.to_u64()] != 0 { LFM3_SWA } else { LFM3_FULL }
+        if kv != 0 && kv != 4 {
+            fail GpuError { message: "layer $l has unsupported KV head count $kv, want 0, 4" }
+        }
+        let slot = if kind == LFM3_FULL { full_slot } else { swa_slot }
+        if kind == LFM3_FULL { full_slot += 1 } else if kind == LFM3_SWA { swa_slot += 1 }
+        let conv = kind == LFM3_CONV
+        layers.push(Lfm3Layer {
+            kind: kind,
+            cache_slot: slot,
+            attn_norm: lfm3_need_vector(index, refs, "${p}attn_norm.weight", n_embd)?,
+            post_attn_norm: lfm3_need_vector(index, refs, "${p}post_attention_norm.weight", n_embd)?,
+            ffn_norm: lfm3_need_vector(index, refs, "${p}ffn_norm.weight", n_embd)?,
+            post_ffn_norm: lfm3_need_vector(index, refs, "${p}post_ffw_norm.weight", n_embd)?,
+            ffn_gate: lfm3_need_weight(index, refs, "${p}ffn_gate.weight", n_embd, n_ff)?,
+            ffn_up: lfm3_need_weight(index, refs, "${p}ffn_up.weight", n_embd, n_ff)?,
+            ffn_down: lfm3_need_weight(index, refs, "${p}ffn_down.weight", n_ff, n_embd)?,
+            attn_q: if conv { none } else { lfm3_need_weight(index, refs, "${p}attn_q.weight", n_embd, heads * head_dim)? },
+            attn_k: if conv { none } else { lfm3_need_weight(index, refs, "${p}attn_k.weight", n_embd, kv_dim)? },
+            attn_v: if conv { none } else { lfm3_need_weight(index, refs, "${p}attn_v.weight", n_embd, kv_dim)? },
+            attn_output: if conv { none } else { lfm3_need_weight(index, refs, "${p}attn_output.weight", heads * head_dim, n_embd)? },
+            attn_q_norm: if conv { none } else { lfm3_need_vector(index, refs, "${p}attn_q_norm.weight", head_dim)? },
+            attn_k_norm: if conv { none } else { lfm3_need_vector(index, refs, "${p}attn_k_norm.weight", head_dim)? },
+            attn_gate: if conv { none } else { lfm3_need_weight(index, refs, "${p}attn_gate.weight", n_embd, heads)? },
+            conv_w: if conv {
+                let w = lfm3_need_tensor(index, refs, "${p}shortconv.conv.weight")?
+                if w.ggml_type != 0 || w.n_in != conv_k || w.n_out != n_embd {
+                    fail GpuError { message: "unexpected shape or type for ${p}shortconv.conv.weight" }
+                }
+                w
+            } else { none },
+            conv_in: if conv { lfm3_need_weight(index, refs, "${p}shortconv.in_proj.weight", n_embd, 3 * n_embd)? } else { none },
+            conv_out: if conv { lfm3_need_weight(index, refs, "${p}shortconv.out_proj.weight", n_embd, n_embd)? } else { none },
+        })
+    }
+    lfm3_check_no_overlaps(names, starts, ends)?
+    let eos = lfm3_need_u32(head, "tokenizer.ggml.eos_token_id")?
+    let config = Config {
+        split_rope: true,
+        layers: n_layers,
+        n_embd: n_embd,
+        n_ff: n_ff,
+        heads: heads,
+        kv_heads: kv_dim / head_dim,
+        head_dim: head_dim,
+        n_vocab: n_vocab,
+        bos: bos_id(head, eos)?,
+        eos: eos,
+        rope_base: rope_base,
+        norm_eps: lfm3_need_f32(head, "lfm3.attention.layer_norm_rms_epsilon")?,
+        data_offset: info.data_offset,
+    }
+    Lfm3Meta {
+        config: config,
+        weights: Weights { rope_freqs: rope_freqs, token_embd: token_embd, output_norm: output_norm, output: output, layers: [] },
+        names: names,
+        refs: refs,
+        layers: layers,
+        rope_base_swa: rope_base_swa,
+        sliding_window: sliding_window,
+        conv_k: conv_k,
+        context_length: context_length,
+    }
+}
+
+/// Header parse result, plus the LFM3 layer table.
+pub struct Lfm3Meta {
+    pub config: Config
+    pub weights: Weights
+    pub names: Vec<str>
+    pub refs: Vec<TensorRef>
+    pub layers: Vec<Lfm3Layer>
+    pub rope_base_swa: f32
+    pub sliding_window: u32
+    pub conv_k: u32
+    pub context_length: u32
+}
+
+pub fn Lfm3Model.open(g: Gpu, path: str) -> Lfm3Model needs { GpuSys } fails { GpuError } {
+    let file_len: u64 = 0
+    let buf = g.map_file(path, mut file_len)?
+    let head = lfm3_read_head(buf, file_len)?
+    let meta = parse_lfm3_meta(head, file_len)?
+    Lfm3Model {
+        config: meta.config,
+        buf: buf,
+        file_len: file_len,
+        head_bytes: head.len(),
+        head: head,
+        weights: meta.weights,
+        names: meta.names,
+        refs: meta.refs,
+        layers: meta.layers,
+        rope_base_swa: meta.rope_base_swa,
+        sliding_window: meta.sliding_window,
+        conv_k: meta.conv_k,
+        context_length: meta.context_length,
+    }
+}
+
+/// The text `blood_cpp info` prints for an LFM3 model.
+pub fn Lfm3Model.info_text(m: Lfm3Model) -> str {
+    let c = m.config
+    let s: str = ""
+    s.push("architecture lfm3\nlayers ${c.layers}\nn_embd ${c.n_embd}\nn_ff ${c.n_ff}\n")
+    s.push("heads ${c.heads}\nkv_heads ${c.kv_heads}\nhead_dim ${c.head_dim}\nn_vocab ${c.n_vocab}\n")
+    s.push("bos ${c.bos}\neos ${c.eos}\nrope_base_bits ${c.rope_base.to_bits()}\n")
+    s.push("rope_base_swa_bits ${m.rope_base_swa.to_bits()}\nnorm_eps_bits ${c.norm_eps.to_bits()}\n")
+    s.push("sliding_window ${m.sliding_window}\nconv_k ${m.conv_k}\ncontext_length ${m.context_length}\n")
+    let n_conv: u64 = 0
+    let n_swa: u64 = 0
+    let n_full: u64 = 0
+    for ly in m.layers {
+        if ly.kind == LFM3_FULL { n_full += 1 } else if ly.kind == LFM3_SWA { n_swa += 1 } else { n_conv += 1 }
+    }
+    s.push("layers_conv $n_conv\nlayers_swa $n_swa\nlayers_full $n_full\ntensors ${m.refs.len()}\n")
+    s.push("file_bytes ${m.file_len}\n")
+    if gguf.get_str(m.head, "lfm3.decision.type") is .Some(dt) { s.push("decision $dt\n") }
+    for ty in [0u32, 2u32, 3u32, 14u32, 1u32, 8u32, 12u32, 30u32] {
+        let count: u64 = 0
+        for r in m.refs { if r.ggml_type == ty { count += 1 } }
+        if count > 0 { s.push("type $ty count $count\n") }
+    }
+    s
+}
+
+priv fn lfm3_read_head(buf: Buf, file_len: u64) -> Vec<u8> needs { GpuSys } fails { GpuError } {
+    let n = if file_len < 16_777_216u64 { file_len } else { 16_777_216u64 }
+    while true {
+        let head: Vec<u8> = std.Vec.filled(n, 0u8)
+        buf.read(0, mut head)?
+        let info = gguf.inspect(head, file_len)
+        if info.status == gguf.Status.NeedMoreBytes && n < file_len {
+            n = if n * 2 < file_len { n * 2 } else { file_len }
+            continue
+        }
+        return head
+    }
+    fail GpuError { message: "unreachable" }
+}
+
+/// Hybrid graph for one sequence: global KV grows to `max_ctx`, SWA layers use 256-token rings,
+/// and each short-conv layer keeps its last `k - 1` gated values.
+pub struct Lfm3Graph {
+    pub config: Config
+    pub max_ctx: u32
+    pub pos: u32
+    priv g: Gpu
+    priv w: Buf
+    priv layers: Vec<Lfm3Layer>
+    priv token_embd: TensorRef
+    priv output_norm: TensorRef
+    priv output: TensorRef
+    priv ops: OpsPipes
+    priv mm: MatmulPipes
+    priv mm_pre: MatmulPrePipes
+    priv conv_pipe: Pipe
+    priv gate_pipe: Pipe
+    priv attn_pipe: Pipe
+    priv attn_q4_pipe: Pipe
+    priv attn_dec_pipe: Pipe
+    priv attn_dec_merge_pipe: Pipe
+    /// Opt-in Q8_0 KV cache (default false = FP16, unchanged). When true the KV
+    /// buffers hold 1 f32 scale + 128 int8 per head/slot (33 u32 = 132 B vs 256 B)
+    /// and the q8 attention/store kernels below are used (Vulkan, head_dim 128).
+    priv kv_q8: bool
+    priv attn_q8_pipe: Option<Pipe>
+    priv attn_q4_q8_pipe: Option<Pipe>
+    priv attn_dec_q8_pipe: Option<Pipe>
+    priv attn_dec_q8_merge_pipe: Option<Pipe>
+    priv kv_q8_pipe: Option<Pipe>
+    priv conv_k: u32
+    priv sliding_window: u32
+    priv full_cap: u32
+    priv swa_cap: u32
+    priv inv_full: Buf
+    priv inv_swa: Buf
+    priv x: Buf
+    priv xn: Buf
+    priv q: Buf
+    priv qn: Buf
+    priv qr: Buf
+    priv k: Buf
+    priv kn: Buf
+    priv v: Buf
+    priv att: Buf
+    priv gated: Buf
+    priv o: Buf
+    priv o2: Buf
+    priv gate_vec: Buf
+    priv bcx: Buf
+    priv y: Buf
+    priv ffn_gate: Buf
+    priv ffn_up: Buf
+    priv ffn_act: Buf
+    priv logits: Buf
+    priv argmax: Buf
+    priv tokens: Buf
+    priv positions: Buf
+    priv row_full: Buf
+    priv row_swa: Buf
+    priv conv_state: Buf
+    priv full_k: Buf
+    priv full_v: Buf
+    priv swa_k: Buf
+    priv swa_v: Buf
+    priv io: Vec<u8>
+    priv eog: Vec<u32>
+    /// Recorded single-token step command buffer, replayed per token. Vulkan-only:
+    /// `template_ok` is false on backends whose begin_persist stub fails (CPU/Metal/CUDA),
+    /// and step() then keeps the ordinary encode/submit path.
+    priv template: Option<Enc>
+    priv template_ok: bool
+    priv template_splits: u32
+}
+
+priv fn lfm3_inv_freq(buf: Buf, off: u64, base: f32, head_dim: u32, mut out: Vec<f32>) needs { GpuSys } fails { GpuError } {
+    let half = head_dim.to_u64() / 2
+    let rf: Vec<u8> = Vec.filled(half * 4, 0u8)
+    let scaled = off != 0
+    if scaled { buf.read(off, mut rf)? }
+    let ln_base = std.f64.ln(base.to_f64())
+    for i in 0u64..half {
+        let step = (2 * i).to_f64() / head_dim.to_f64()
+        let f = if scaled { std.f32.from_bits(std.bytes.load_u32_le(rf, i * 4)).to_f64() } else { 1.0 }
+        let val = if scaled && f > 1.0e20 { 0.0 } else { std.f64.exp(-step * ln_base) / f }
+        out.push(val.to_f32())
+    }
+}
+
+/// Bytes of one KV layer (K or V) for `cap` slots.
+priv fn lfm3_kv_layer_bytes(c: Config, cap: u32, kv_q8: bool) -> u64 {
+    if kv_q8 { c.kv_heads.to_u64() * cap.to_u64() * 33u64 * 4u64 }
+    else { cap.to_u64() * c.kv_heads.to_u64() * c.head_dim.to_u64() * 2u64 }
+}
+
+/// Bytes between heads in the head-major full-attention cache.
+priv fn lfm3_kv_head_stride_bytes(c: Config, cap: u32, kv_q8: bool) -> u64 {
+    if kv_q8 { cap.to_u64() * 33u64 * 4u64 }
+    else { cap.to_u64() * c.head_dim.to_u64() * 2u64 }
+}
+
+/// Bytes of `pos` slots of one head in the head-major full-attention cache.
+priv fn lfm3_kv_pos_head_bytes(c: Config, pos: u32, kv_q8: bool) -> u64 {
+    if kv_q8 { pos.to_u64() * 33u64 * 4u64 }
+    else { pos.to_u64() * c.head_dim.to_u64() * 2u64 }
+}
+
+pub fn Lfm3Graph.open(g: Gpu, m: Lfm3Model, max_ctx: u32) -> Lfm3Graph needs { GpuSys } fails { GpuError } {
+    Lfm3Graph.open_with(g, m, max_ctx, false)?
+}
+
+/// Opens the graph; `kv_q8` selects the opt-in Q8_0 KV cache (Vulkan, head_dim 128).
+pub fn Lfm3Graph.open_with(g: Gpu, m: Lfm3Model, max_ctx: u32, kv_q8: bool) -> Lfm3Graph needs { GpuSys } fails { GpuError } {
+    let c = m.config
+    if max_ctx == 0 { fail GpuError { message: "LFM3 context must be at least 1 token" } }
+    if max_ctx > m.context_length {
+        fail GpuError { message: "context capacity $max_ctx exceeds the model context ${m.context_length}" }
+    }
+    if kv_q8 && c.head_dim != 128u32 {
+        fail GpuError { message: "q8_0 KV cache requires head_dim 128, got ${c.head_dim}" }
+    }
+    let s = Shape { rows: 1, heads: c.heads, kv_heads: c.kv_heads, head_dim: c.head_dim, chunk: PREFIX_CHUNK }
+    let ops = OpsPipes.open(g, s)?
+    let ops = ops.split_rope()
+    let mm = MatmulPipes.open(g, s)?
+    let mm_pre = MatmulPrePipes.open(g, s)?
+    let zero5 = [0u32, 0, 0, 0, 0]
+    let conv_pipe = g.pipeline("lfm3_conv", zero5)?
+    let gate_pipe = g.pipeline("lfm3_gate", zero5)?
+    let attn_pipe = g.pipeline("lfm3_attn", zero5)?
+    let attn_q4_pipe = g.pipeline("lfm3_attn_q4", zero5)?
+    let attn_dec_pipe = g.pipeline("lfm3_attn_dec", zero5)?
+    let template_ok: bool = try { let te = g.begin_persist()?; te.drop_template()?; true } catch { GpuError { .. } => false }
+    let attn_dec_merge_pipe = attn_dec_pipe
+    if template_ok { attn_dec_merge_pipe = g.pipeline("lfm3_attn_dec", [1u32, 0, 0, 0, 0])? }
+    let attn_q8_pipe: Option<Pipe> = .None
+    let attn_q4_q8_pipe: Option<Pipe> = .None
+    let attn_dec_q8_pipe: Option<Pipe> = .None
+    let attn_dec_q8_merge_pipe: Option<Pipe> = .None
+    let kv_q8_pipe: Option<Pipe> = .None
+    let res_q8_pipe: Option<Pipe> = .None
+    if kv_q8 {
+        // New kernels only exist on Vulkan; on other backends pipeline creation fails
+        // and the flag is refused instead of silently mixing cache layouts.
+        let r1: Option<Pipe> = try { .Some(g.pipeline("lfm3_attn_q8", zero5)?) } catch { GpuError { .. } => res_q8_pipe }
+        if r1 is .None { fail GpuError { message: "--kv-q8 is only available on the Vulkan backend" } }
+        attn_q8_pipe = r1
+        let r2: Option<Pipe> = try { .Some(g.pipeline("lfm3_attn_q4_q8", zero5)?) } catch { GpuError { .. } => res_q8_pipe }
+        let r3: Option<Pipe> = try { .Some(g.pipeline("lfm3_attn_dec_q8", zero5)?) } catch { GpuError { .. } => res_q8_pipe }
+        let r4: Option<Pipe> = try { .Some(g.pipeline("lfm3_kv_store_q8", zero5)?) } catch { GpuError { .. } => res_q8_pipe }
+        if r2 is .None || r3 is .None || r4 is .None { fail GpuError { message: "q8 KV kernels missing" } }
+        attn_q4_q8_pipe = r2
+        attn_dec_q8_pipe = r3
+        kv_q8_pipe = r4
+        attn_dec_q8_merge_pipe = attn_dec_q8_pipe
+        if template_ok {
+            let r5: Option<Pipe> = try { .Some(g.pipeline("lfm3_attn_dec_q8", [1u32, 0, 0, 0, 0])?) } catch { GpuError { .. } => res_q8_pipe }
+            attn_dec_q8_merge_pipe = r5
+        }
+    }
+
+    let e = c.n_embd.to_u64()
+    let hd = c.heads.to_u64() * c.head_dim.to_u64()
+    let gd = c.kv_heads.to_u64() * c.head_dim.to_u64()
+    let f = c.n_ff.to_u64()
+    let full_cap = max_ctx
+    let swa_cap = m.sliding_window * 2
+    if swa_cap == 0 { fail GpuError { message: "invalid LFM3 sliding window" } }
+    let n_full: u64 = 0
+    let n_swa: u64 = 0
+    let n_conv: u64 = 0
+    for ly in m.layers {
+        if ly.kind == LFM3_FULL { n_full += 1 } else if ly.kind == LFM3_SWA { n_swa += 1 } else { n_conv += 1 }
+    }
+    let nb = LFM3_CHUNK.to_u64()
+    let full_layer_bytes = lfm3_kv_layer_bytes(c, full_cap, kv_q8)
+    let swa_layer_bytes = lfm3_kv_layer_bytes(c, swa_cap, kv_q8)
+    let inv_full: Vec<f32> = []
+    let inv_swa: Vec<f32> = []
+    lfm3_inv_freq(m.buf, m.weights.rope_freqs.off, c.rope_base, c.head_dim, mut inv_full)?
+    lfm3_inv_freq(m.buf, 0, m.rope_base_swa, c.head_dim, mut inv_swa)?
+    let inv_full_buf = g.buffer((c.head_dim / 2).to_u64() * 4)?
+    let inv_swa_buf = g.buffer((c.head_dim / 2).to_u64() * 4)?
+    inv_full_buf.write(0, lfm3_f32_bytes(inv_full))?
+    inv_swa_buf.write(0, lfm3_f32_bytes(inv_swa))?
+
+    let gr = Lfm3Graph {
+        config: c,
+        max_ctx: max_ctx,
+        pos: 0,
+        g: g,
+        w: m.buf,
+        layers: m.layers.clone(),
+        token_embd: m.weights.token_embd,
+        output_norm: m.weights.output_norm,
+        output: m.weights.output,
+        ops: ops,
+        mm: mm,
+        mm_pre: mm_pre,
+        conv_pipe: conv_pipe,
+        gate_pipe: gate_pipe,
+        attn_pipe: attn_pipe,
+        attn_q4_pipe: attn_q4_pipe,
+        attn_dec_pipe: attn_dec_pipe,
+        attn_dec_merge_pipe: attn_dec_merge_pipe,
+        conv_k: m.conv_k,
+        sliding_window: m.sliding_window,
+        full_cap: full_cap,
+        swa_cap: swa_cap,
+        inv_full: inv_full_buf,
+        inv_swa: inv_swa_buf,
+        x: g.buffer(nb * e * 4)?,
+        xn: g.buffer(nb * e * 4)?,
+        q: g.buffer(nb * hd * 4)?,
+        qn: g.buffer(nb * hd * 4)?,
+        qr: g.buffer(nb * hd * 4)?,
+        k: g.buffer(nb * gd * 4)?,
+        kn: g.buffer(nb * gd * 4)?,
+        v: g.buffer(nb * gd * 4)?,
+        att: g.buffer(nb * hd * 4)?,
+        gated: g.buffer(nb * hd * 4)?,
+        o: g.buffer(nb * e * 4)?,
+        o2: g.buffer(nb * e * 4)?,
+        gate_vec: g.buffer(nb * c.heads.to_u64() * 4)?,
+        bcx: g.buffer(nb * 3 * e * 4)?,
+        y: g.buffer(nb * e * 4)?,
+        ffn_gate: g.buffer(nb * f * 4)?,
+        ffn_up: g.buffer(nb * f * 4)?,
+        ffn_act: g.buffer(nb * f * 4)?,
+        logits: g.buffer(c.n_vocab.to_u64() * 4)?,
+        argmax: g.buffer(4)?,
+        tokens: g.buffer(nb * 4)?,
+        positions: g.buffer(nb * 4)?,
+        row_full: g.buffer(nb * 4)?,
+        row_swa: g.buffer(nb * 4)?,
+        conv_state: g.buffer(c.layers.to_u64() * e * (m.conv_k - 1).to_u64() * 4)?,
+        full_k: g.buffer(n_full * full_layer_bytes)?,
+        full_v: g.buffer(n_full * full_layer_bytes)?,
+        swa_k: g.buffer(n_swa * swa_layer_bytes)?,
+        swa_v: g.buffer(n_swa * swa_layer_bytes)?,
+        io: [],
+        eog: [m.config.eos],
+        template: .None,
+        template_ok: template_ok,
+        template_splits: 0,
+        kv_q8: kv_q8,
+        attn_q8_pipe: attn_q8_pipe,
+        attn_q4_q8_pipe: attn_q4_q8_pipe,
+        attn_dec_q8_pipe: attn_dec_q8_pipe,
+        attn_dec_q8_merge_pipe: attn_dec_q8_merge_pipe,
+        kv_q8_pipe: kv_q8_pipe,
+    }
+    g.resident([gr.w, gr.inv_full, gr.inv_swa, gr.x, gr.xn, gr.q, gr.qn, gr.qr, gr.k, gr.kn, gr.v,
+        gr.att, gr.gated, gr.o, gr.o2, gr.gate_vec, gr.bcx, gr.y, gr.ffn_gate, gr.ffn_up, gr.ffn_act,
+        gr.logits, gr.argmax, gr.tokens, gr.positions, gr.row_full, gr.row_swa, gr.conv_state,
+        gr.full_k, gr.full_v, gr.swa_k, gr.swa_v])?
+    gr
+}
+
+priv fn lfm3_f32_bytes(v: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in v { out.push_u32_le(x.to_bits()) }
+    out
+}
+
+priv fn lfm3_read_f32(b: Buf, count: u64) -> Vec<f32> needs { GpuSys } fails { GpuError } {
+    let bytes: Vec<u8> = Vec.filled(count * 4, 0u8)
+    b.read(0, mut bytes)?
+    let out: Vec<f32> = []
+    for i in 0u64..count { out.push(std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4))) }
+    out
+}
+
+priv fn Lfm3Graph.lfm3_put_u32(mut gr: Lfm3Graph, b: Buf, v: u32) needs { GpuSys } fails { GpuError } {
+    gr.io.clear()
+    gr.io.push_u32_le(v)
+    b.write(0, gr.io)?
+}
+
+/// Writes the token, position, and cache-row inputs of a batch starting at `pos0`.
+priv fn Lfm3Graph.put_batch(mut gr: Lfm3Graph, tokens: [u32], pos0: u32) needs { GpuSys } fails { GpuError } {
+    let n = tokens.len()
+    let c = gr.config
+    if n == 0 { fail GpuError { message: "empty LFM3 batch" } }
+    if pos0.to_u64() + n > gr.max_ctx.to_u64() {
+        fail GpuError { message: "LFM3 batch at $pos0 with $n tokens overflows context ${gr.max_ctx}" }
+    }
+    for id in tokens { if id >= c.n_vocab { fail GpuError { message: "token $id is outside vocabulary ${c.n_vocab}" } } }
+    let d = c.head_dim.to_u64()
+    gr.io.clear()
+    for id in tokens { gr.io.push_u32_le(id) }
+    gr.tokens.write(0, gr.io)?
+    gr.io.clear()
+    for i in 0u64..n {
+        gr.io.push_u32_le((pos0.to_u64() + i).to_u32())
+        gr.io.push_u32_le((((pos0.to_u64() + i) * d)).to_u32())
+        gr.io.push_u32_le((((pos0.to_u64() + i) % gr.swa_cap.to_u64()) * d).to_u32())
+    }
+    let pbytes: Vec<u8> = []
+    let fbytes: Vec<u8> = []
+    let sbytes: Vec<u8> = []
+    for i in 0u64..n {
+        pbytes.push_u32_le((pos0.to_u64() + i).to_u32())
+        fbytes.push_u32_le(((pos0.to_u64() + i) * d).to_u32())
+        sbytes.push_u32_le((((pos0.to_u64() + i) % gr.swa_cap.to_u64()) * d).to_u32())
+    }
+    gr.positions.write(0, pbytes)?
+    gr.row_full.write(0, fbytes)?
+    gr.row_swa.write(0, sbytes)?
+}
+
+priv fn Lfm3Graph.mm_enc(gr: Lfm3Graph, e: Enc, t: TensorRef, x: Buf, y: Buf, n: u32) needs { GpuSys } fails { GpuError } {
+    if n == 1 { gr.mm.enc(e, gr.w, t, lfm3_at(x, 0), lfm3_at(y, 0), n)? }
+    else { gr.mm_pre.enc(e, gr.w, t, lfm3_at(x, 0), lfm3_at(y, 0), n)? }
+}
+
+/// Runs layers `0..24` for `n` rows at `pos0`, optionally writing the head for a single row.
+priv fn Lfm3Graph.enc_forward(gr: Lfm3Graph, enc: Enc, n: u32, pos0: u32, head: bool) needs { GpuSys } fails { GpuError } {
+    let c = gr.config
+    let e = c.n_embd.to_u64()
+    let hd = c.heads.to_u64() * c.head_dim.to_u64()
+    let gd = c.kv_heads.to_u64() * c.head_dim.to_u64()
+    let ff = c.n_ff.to_u64()
+    let d = c.head_dim.to_u64()
+    let s = Shape { rows: 1, heads: c.heads, kv_heads: c.kv_heads, head_dim: c.head_dim, chunk: PREFIX_CHUNK }
+    gr.ops.enc_embed(enc, gr.w, gr.token_embd, lfm3_at(gr.tokens, 0), lfm3_at(gr.x, 0), n)?
+    enc.barrier()?
+    let full_layer_bytes = lfm3_kv_layer_bytes(c, gr.full_cap, gr.kv_q8)
+    let swa_layer_bytes = lfm3_kv_layer_bytes(c, gr.swa_cap, gr.kv_q8)
+    let xn_ready = false
+    for li in 0u64..gr.layers.len() {
+        let ly = gr.layers[li]
+        if !xn_ready {
+            gr.ops.enc_rms_norm(enc, lfm3_at(gr.x, 0), lfm3_at(gr.w, ly.attn_norm.off), lfm3_at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
+        }
+        xn_ready = false
+        enc.barrier()?
+        if ly.kind == LFM3_CONV {
+            gr.mm_enc(enc, ly.conv_in, gr.xn, gr.bcx, n)?
+            enc.barrier()?
+            let state_off = li * e * (gr.conv_k - 1).to_u64() * 4
+            enc.pipe(gr.conv_pipe)?
+            enc.buf(0, gr.bcx, 0)?
+            enc.buf(1, gr.w, ly.conv_w.off)?
+            enc.buf(2, gr.conv_state, state_off)?
+            enc.buf(3, gr.y, 0)?
+            enc.params(4, [n, c.n_embd, gr.conv_k, gr.conv_k - 1])?
+            enc.dispatch([(c.n_embd + 255) / 256, 1u32, 1u32], [256u32, 1u32, 1u32])?
+            enc.barrier()?
+            gr.mm_enc(enc, ly.conv_out, gr.y, gr.o, n)?
+            enc.barrier()?
+        } else {
+            gr.mm_enc(enc, ly.attn_q, gr.xn, gr.q, n)?
+            gr.mm_enc(enc, ly.attn_k, gr.xn, gr.k, n)?
+            gr.mm_enc(enc, ly.attn_v, gr.xn, gr.v, n)?
+            gr.mm_enc(enc, ly.attn_gate, gr.xn, gr.gate_vec, n)?
+            enc.barrier()?
+            gr.ops.enc_rms_norm(enc, lfm3_at(gr.q, 0), lfm3_at(gr.w, ly.attn_q_norm.off), lfm3_at(gr.qn, 0), n * c.heads, c.head_dim, c.norm_eps)?
+            gr.ops.enc_rms_norm(enc, lfm3_at(gr.k, 0), lfm3_at(gr.w, ly.attn_k_norm.off), lfm3_at(gr.kn, 0), n * c.kv_heads, c.head_dim, c.norm_eps)?
+            enc.barrier()?
+            let inv = if ly.kind == LFM3_FULL { gr.inv_full } else { gr.inv_swa }
+            let cap = if ly.kind == LFM3_FULL { gr.full_cap } else { gr.swa_cap }
+            let window = if ly.kind == LFM3_FULL { 0u32 } else { gr.sliding_window }
+            let cache_off = if ly.kind == LFM3_FULL { ly.cache_slot.to_u64() * full_layer_bytes } else { ly.cache_slot.to_u64() * swa_layer_bytes }
+            let k_cache = if ly.kind == LFM3_FULL { gr.full_k } else { gr.swa_k }
+            let v_cache = if ly.kind == LFM3_FULL { gr.full_v } else { gr.swa_v }
+            let row_base = if ly.kind == LFM3_FULL { gr.row_full } else { gr.row_swa }
+            gr.ops.enc_rope_q(enc, s, lfm3_at(gr.qn, 0), lfm3_at(gr.qr, 0), lfm3_at(inv, 0), lfm3_at(gr.positions, 0), n)?
+            if gr.kv_q8 {
+                let kp = match gr.kv_q8_pipe { .Some(pp) => pp, .None => fail GpuError { message: "q8 KV store pipeline missing" } }
+                enc.pipe(kp)?
+                enc.buf(0, gr.kn, 0)?
+                enc.buf(1, gr.v, 0)?
+                enc.buf(2, k_cache, cache_off)?
+                enc.buf(3, v_cache, cache_off)?
+                enc.buf(4, inv, 0)?
+                enc.buf(5, gr.positions, 0)?
+                enc.buf(6, row_base, 0)?
+                enc.params(7, [n, c.kv_heads, c.head_dim, (cap.to_u64() * d).to_u32()])?
+                enc.dispatch([c.kv_heads, n, 1u32], [128u32, 1u32, 1u32])?
+            } else {
+                gr.ops.enc_kv_store(enc, s, lfm3_at(gr.kn, 0), lfm3_at(gr.v, 0), lfm3_at(k_cache, cache_off), lfm3_at(v_cache, cache_off), lfm3_at(inv, 0), lfm3_at(gr.positions, 0), lfm3_at(row_base, 0), n, (cap.to_u64() * d).to_u32())?
+            }
+            enc.barrier()?
+            let scale = 1.0f32 / std.f32.sqrt(c.head_dim.to_f32())
+            let total = pos0 + 1u32
+            let splits = lf_dec_splits(total)
+            // The split-K decode kernel also handles a full sliding window (window/cap are
+            // runtime params and it indexes slots by j % cap), so SWA layers join once
+            // their window is full.
+            let use_dec = n == 1 && (ly.kind == LFM3_FULL || (ly.kind == LFM3_SWA && window > 0u32 && total >= window))
+                && c.heads == c.kv_heads * 4 && c.head_dim == 128 && total >= 512u32
+            let attn_pipe_sel = gr.attn_pipe
+            if gr.kv_q8 {
+                attn_pipe_sel = match gr.attn_q8_pipe { .Some(pp) => pp, .None => fail GpuError { message: "q8 attention pipeline missing" } }
+            }
+            if use_dec {
+                let flags = 1u32 | (splits << 16u32)
+                // Template mode (Vulkan): positions come from binding 5 and the split
+                // count/phase from the dispatch shape, so the recorded step replays
+                // unchanged; params still carry pos0/splits/phase for CPU/Metal.
+                let dgx = if gr.template_ok { c.kv_heads * gr.template_splits } else { c.kv_heads * splits }
+                let dec_pipe = if gr.kv_q8 {
+                    match gr.attn_dec_q8_pipe { .Some(pp) => pp, .None => fail GpuError { message: "q8 decode attention pipeline missing" } }
+                } else { gr.attn_dec_pipe }
+                enc.pipe(dec_pipe)?
+                enc.buf(0, gr.qr, 0)?
+                enc.buf(1, k_cache, cache_off)?
+                enc.buf(2, v_cache, cache_off)?
+                enc.buf(3, gr.att, 0)?
+                if gr.template_ok { enc.buf(5, gr.positions, 0)? }
+                enc.params(4, [flags, c.heads, c.kv_heads, c.head_dim, cap, pos0, window, scale.to_bits()])?
+                enc.dispatch([dgx, 1u32, 1u32], [256u32, 1u32, 1u32])?
+                if gr.template_ok {
+                    // bc_enc_pipeline clears slot bindings; rebind for the merge pipe.
+                    let merge_pipe = if gr.kv_q8 {
+                        match gr.attn_dec_q8_merge_pipe { .Some(pp) => pp, .None => fail GpuError { message: "q8 decode merge pipeline missing" } }
+                    } else { gr.attn_dec_merge_pipe }
+                    enc.pipe(merge_pipe)?
+                    enc.buf(0, gr.qr, 0)?
+                    enc.buf(1, k_cache, cache_off)?
+                    enc.buf(2, v_cache, cache_off)?
+                    enc.buf(3, gr.att, 0)?
+                    enc.buf(5, gr.positions, 0)?
+                }
+                enc.params(4, [flags | (1u32 << 24u32), c.heads, c.kv_heads, c.head_dim, cap, pos0, window, scale.to_bits()])?
+                enc.dispatch([c.heads, 1u32, 1u32], [256u32, 1u32, 1u32])?
+            } else if window == 0u32 && n >= 4u32 && c.head_dim == 128u32 {
+                let q4_pipe = if gr.kv_q8 {
+                    match gr.attn_q4_q8_pipe { .Some(pp) => pp, .None => fail GpuError { message: "q8 prefill attention pipeline missing" } }
+                } else { gr.attn_q4_pipe }
+                enc.pipe(q4_pipe)?
+                enc.buf(0, gr.qr, 0)?
+                enc.buf(1, k_cache, cache_off)?
+                enc.buf(2, v_cache, cache_off)?
+                enc.buf(3, gr.att, 0)?
+                enc.params(4, [n, c.heads, c.kv_heads, c.head_dim, cap, pos0, window, scale.to_bits()])?
+                enc.dispatch([((n + 3u32) / 4u32) * c.heads, 1u32, 1u32], [256u32, 1u32, 1u32])?
+            } else {
+                enc.pipe(attn_pipe_sel)?
+                enc.buf(0, gr.qr, 0)?
+                enc.buf(1, k_cache, cache_off)?
+                enc.buf(2, v_cache, cache_off)?
+                enc.buf(3, gr.att, 0)?
+                if gr.template_ok { enc.buf(5, gr.positions, 0)? }
+                enc.params(4, [n, c.heads, c.kv_heads, c.head_dim, cap, pos0, window, scale.to_bits()])?
+                enc.dispatch([n * c.heads, 1u32, 1u32], [256u32, 1u32, 1u32])?
+            }
+            enc.barrier()?
+            enc.pipe(gr.gate_pipe)?
+            enc.buf(0, gr.att, 0)?
+            enc.buf(1, gr.gate_vec, 0)?
+            enc.buf(2, gr.gated, 0)?
+            enc.params(3, [n, c.heads, c.head_dim, 0u32])?
+            enc.dispatch([(n * c.heads * c.head_dim + 127) / 128, 1u32, 1u32], [128u32, 1u32, 1u32])?
+            enc.barrier()?
+            gr.mm_enc(enc, ly.attn_output, gr.gated, gr.o, n)?
+            enc.barrier()?
+        }
+        let fused_tail_attn = gr.ops.enc_rms_add_rms(enc, lfm3_at(gr.o, 0), lfm3_at(gr.w, ly.post_attn_norm.off),
+            lfm3_at(gr.x, 0), lfm3_at(gr.w, ly.ffn_norm.off), lfm3_at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
+        if !fused_tail_attn {
+            gr.ops.enc_rms_norm(enc, lfm3_at(gr.o, 0), lfm3_at(gr.w, ly.post_attn_norm.off), lfm3_at(gr.o2, 0), n, c.n_embd, c.norm_eps)?
+            enc.barrier()?
+            gr.ops.enc_add_rms_norm(enc, lfm3_at(gr.x, 0), lfm3_at(gr.o2, 0), lfm3_at(gr.w, ly.ffn_norm.off), lfm3_at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
+        }
+        enc.barrier()?
+        let fused_gu = if n == 1 { gr.mm.enc_ffn_gu(enc, gr.w, ly.ffn_gate, ly.ffn_up, lfm3_at(gr.xn, 0), gr.ffn_gate, gr.ffn_up)? } else { false }
+        if !fused_gu {
+            gr.mm_enc(enc, ly.ffn_gate, gr.xn, gr.ffn_gate, n)?
+            gr.mm_enc(enc, ly.ffn_up, gr.xn, gr.ffn_up, n)?
+        }
+        enc.barrier()?
+        gr.ops.enc_swiglu(enc, lfm3_at(gr.ffn_gate, 0), lfm3_at(gr.ffn_up, 0), lfm3_at(gr.ffn_act, 0), n * c.n_ff)?
+        enc.barrier()?
+        gr.mm_enc(enc, ly.ffn_down, gr.ffn_act, gr.o, n)?
+        enc.barrier()?
+        let has_next = li + 1 < gr.layers.len()
+        let fused_tail_ffn = if has_next {
+            let nw = gr.layers[li + 1]
+            let ok = gr.ops.enc_rms_add_rms(enc, lfm3_at(gr.o, 0), lfm3_at(gr.w, ly.post_ffn_norm.off),
+                lfm3_at(gr.x, 0), lfm3_at(gr.w, nw.attn_norm.off), lfm3_at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
+            if ok { xn_ready = true }
+            ok
+        } else if head {
+            let ok = gr.ops.enc_rms_add_rms(enc, lfm3_at(gr.o, 0), lfm3_at(gr.w, ly.post_ffn_norm.off),
+                lfm3_at(gr.x, 0), lfm3_at(gr.w, gr.output_norm.off), lfm3_at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
+            if ok { xn_ready = true }
+            ok
+        } else { false }
+        if !fused_tail_ffn {
+            gr.ops.enc_rms_norm(enc, lfm3_at(gr.o, 0), lfm3_at(gr.w, ly.post_ffn_norm.off), lfm3_at(gr.o2, 0), n, c.n_embd, c.norm_eps)?
+            enc.barrier()?
+            if has_next {
+                let nw = gr.layers[li + 1]
+                gr.ops.enc_add_rms_norm(enc, lfm3_at(gr.x, 0), lfm3_at(gr.o2, 0), lfm3_at(gr.w, nw.attn_norm.off), lfm3_at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
+                xn_ready = true
+            } else if head {
+                gr.ops.enc_add_rms_norm(enc, lfm3_at(gr.x, 0), lfm3_at(gr.o2, 0), lfm3_at(gr.w, gr.output_norm.off), lfm3_at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
+                xn_ready = true
+            } else {
+                gr.ops.enc_add(enc, lfm3_at(gr.x, 0), lfm3_at(gr.o2, 0), lfm3_at(gr.x, 0), n * c.n_embd)?
+            }
+        }
+        enc.barrier()?
+    }
+    if head {
+        if n != 1 { fail GpuError { message: "LFM3 head needs exactly one row" } }
+        if !xn_ready {
+            gr.ops.enc_rms_norm(enc, lfm3_at(gr.x, 0), lfm3_at(gr.w, gr.output_norm.off), lfm3_at(gr.xn, 0), 1, c.n_embd, c.norm_eps)?
+        }
+        enc.barrier()?
+        gr.mm_enc(enc, gr.output, gr.xn, gr.logits, 1)?
+        enc.barrier()?
+        gr.ops.enc_argmax(enc, lfm3_at(gr.logits, 0), lfm3_at(gr.argmax, 0), 1, c.n_vocab)?
+        enc.barrier()?
+    }
+}
+
+/// Magic and header size of an exact LFM3 hybrid-state checkpoint.
+pub const LFM3_CKPT_MAGIC: str = "LBLF0001"
+pub const LFM3_CKPT_VERSION: u32 = 2
+pub const LFM3_CKPT_HEADER: u64 = 96
+
+/// Layer geometry of a LFM3 graph's checkpoint.
+pub fn Lfm3Graph.checkpoint_header(gr: Lfm3Graph) -> Vec<u8> {
+    let c = gr.config
+    let e = c.n_embd.to_u64()
+    let n_full: u32 = 0
+    let n_swa: u32 = 0
+    for ly in gr.layers {
+        if ly.kind == LFM3_FULL { n_full += 1 } else if ly.kind == LFM3_SWA { n_swa += 1 }
+    }
+    let conv_bytes = c.layers.to_u64() * e * (gr.conv_k - 1).to_u64() * 4
+    let swa_layer_bytes = lfm3_kv_layer_bytes(c, gr.swa_cap, gr.kv_q8)
+    let full_layer_bytes = lfm3_kv_layer_bytes(c, gr.full_cap, gr.kv_q8)
+    let pos_bytes = lfm3_kv_pos_head_bytes(c, gr.pos, gr.kv_q8)
+    let payload_len = conv_bytes + 2 * n_swa.to_u64() * swa_layer_bytes + n_full.to_u64() * 2 * pos_bytes
+    let b: Vec<u8> = []
+    for ch in std.bytes.of_str(LFM3_CKPT_MAGIC) { b.push(ch) }
+    b.push_u32_le(LFM3_CKPT_VERSION)
+    b.push_u32_le(c.layers)
+    b.push_u32_le(n_full)
+    b.push_u32_le(n_swa)
+    b.push_u32_le(c.kv_heads)
+    b.push_u32_le(c.head_dim)
+    b.push_u32_le(gr.swa_cap)
+    b.push_u32_le(gr.conv_k)
+    b.push_u32_le(gr.pos)
+    b.push_u32_le(c.n_embd)
+    b.push_u64_le(conv_bytes)
+    b.push_u64_le(swa_layer_bytes)
+    b.push_u64_le(full_layer_bytes)
+    b.push_u64_le(payload_len)
+    b.push_u64_le(0)
+    // pad to 96 bytes if needed
+    while b.len() < LFM3_CKPT_HEADER { b.push(0u8) }
+    b
+}
+
+/// Serializes the exact hybrid state: short-conv history, SWA rings, global KV up to `pos`, and pos.
+pub fn Lfm3Graph.export_state(gr: Lfm3Graph) -> Vec<u8> needs { GpuSys } fails { GpuError } {
+    let c = gr.config
+    let header = gr.checkpoint_header()
+    let out: Vec<u8> = []
+    for b in header { out.push(b) }
+    let conv_bytes = c.layers.to_u64() * c.n_embd.to_u64() * (gr.conv_k - 1).to_u64() * 4
+    let conv: Vec<u8> = Vec.filled(conv_bytes, 0u8)
+    gr.conv_state.read(0, mut conv)?
+    for x in conv { out.push(x) }
+    let swa_layer_bytes = lfm3_kv_layer_bytes(c, gr.swa_cap, gr.kv_q8)
+        for ly in gr.layers {
+        if ly.kind != LFM3_SWA { continue }
+        let part: Vec<u8> = Vec.filled(swa_layer_bytes, 0u8)
+        gr.swa_k.read(ly.cache_slot.to_u64() * swa_layer_bytes, mut part)?
+        for x in part { out.push(x) }
+    }
+    for ly in gr.layers {
+        if ly.kind != LFM3_SWA { continue }
+        let part: Vec<u8> = Vec.filled(swa_layer_bytes, 0u8)
+        gr.swa_v.read(ly.cache_slot.to_u64() * swa_layer_bytes, mut part)?
+        for x in part { out.push(x) }
+    }
+    let full_layer_bytes = lfm3_kv_layer_bytes(c, gr.full_cap, gr.kv_q8)
+    // Full KV is head-major (head h occupies its per-head stride of a layer): export each
+    // head's first `pos` rows, not one contiguous prefix of the layer buffer.
+    let head_stride_bytes = lfm3_kv_head_stride_bytes(c, gr.full_cap, gr.kv_q8)
+    let pos_head_bytes = lfm3_kv_pos_head_bytes(c, gr.pos, gr.kv_q8)
+    if pos_head_bytes > 0 {
+        for ly in gr.layers {
+            if ly.kind != LFM3_FULL { continue }
+            for h in 0u64..c.kv_heads.to_u64() {
+                let part: Vec<u8> = Vec.filled(pos_head_bytes, 0u8)
+                gr.full_k.read(ly.cache_slot.to_u64() * full_layer_bytes + h * head_stride_bytes, mut part)?
+                for x in part { out.push(x) }
+            }
+        }
+        for ly in gr.layers {
+            if ly.kind != LFM3_FULL { continue }
+            for h in 0u64..c.kv_heads.to_u64() {
+                let part: Vec<u8> = Vec.filled(pos_head_bytes, 0u8)
+                gr.full_v.read(ly.cache_slot.to_u64() * full_layer_bytes + h * head_stride_bytes, mut part)?
+                for x in part { out.push(x) }
+            }
+        }
+    }
+    out
+}
+
+/// Restores an exact checkpoint; the graph continues at the checkpoint's position.
+pub fn Lfm3Graph.import_state(mut gr: Lfm3Graph, data: [u8]) needs { GpuSys } fails { GpuError } {
+    if data.len() < LFM3_CKPT_HEADER { fail GpuError { message: "checkpoint is shorter than its header" } }
+    let magic = std.text.from_utf8_slice(data[0..8]) catch { std.Malformed { .. } => "" }
+    if magic != LFM3_CKPT_MAGIC { fail GpuError { message: "checkpoint has a bad magic" } }
+    let version = std.bytes.load_u32_le(data, 8)
+    let layers = std.bytes.load_u32_le(data, 12)
+    let n_full = std.bytes.load_u32_le(data, 16)
+    let n_swa = std.bytes.load_u32_le(data, 20)
+    let kv_heads = std.bytes.load_u32_le(data, 24)
+    let head_dim = std.bytes.load_u32_le(data, 28)
+    let swa_cap = std.bytes.load_u32_le(data, 32)
+    let conv_k = std.bytes.load_u32_le(data, 36)
+    let pos = std.bytes.load_u32_le(data, 40)
+    let n_embd = std.bytes.load_u32_le(data, 44)
+    let conv_bytes = std.bytes.load_u64_le(data, 48)
+    let swa_layer_bytes = std.bytes.load_u64_le(data, 56)
+    let full_layer_bytes = std.bytes.load_u64_le(data, 64)
+    let payload_len = std.bytes.load_u64_le(data, 72)
+    let c = gr.config
+    let n_full_actual: u32 = 0
+    let n_swa_actual: u32 = 0
+    for ly in gr.layers {
+        if ly.kind == LFM3_FULL { n_full_actual += 1 } else if ly.kind == LFM3_SWA { n_swa_actual += 1 }
+    }
+    if version != LFM3_CKPT_VERSION || layers != c.layers || kv_heads != c.kv_heads || head_dim != c.head_dim
+        || n_full != n_full_actual || n_swa != n_swa_actual
+        || swa_cap != gr.swa_cap || conv_k != gr.conv_k || n_embd != c.n_embd || pos > gr.max_ctx {
+        fail GpuError { message: "checkpoint does not match this model or context" }
+    }
+    if LFM3_CKPT_HEADER + payload_len != data.len() {
+        fail GpuError { message: "checkpoint length does not match its header" }
+    }
+    let want_conv = c.layers.to_u64() * c.n_embd.to_u64() * (gr.conv_k - 1).to_u64() * 4
+    let want_swa = lfm3_kv_layer_bytes(c, gr.swa_cap, gr.kv_q8)
+    let want_full = lfm3_kv_layer_bytes(c, gr.full_cap, gr.kv_q8)
+    let want_pos = lfm3_kv_pos_head_bytes(c, pos, gr.kv_q8)
+    if conv_bytes != want_conv || swa_layer_bytes != want_swa || full_layer_bytes != want_full {
+        fail GpuError { message: "checkpoint geometry does not match this graph" }
+    }
+    let expected = conv_bytes + 2 * n_swa.to_u64() * swa_layer_bytes + n_full.to_u64() * 2 * want_pos
+    if expected != payload_len { fail GpuError { message: "checkpoint payload size is inconsistent" } }
+    let at = LFM3_CKPT_HEADER
+    gr.conv_state.write(0, data[at..at + conv_bytes].clone())?
+    at += conv_bytes
+    for ly in gr.layers {
+        if ly.kind != LFM3_SWA { continue }
+        gr.swa_k.write(ly.cache_slot.to_u64() * swa_layer_bytes, data[at..at + swa_layer_bytes].clone())?
+        at += swa_layer_bytes
+    }
+    for ly in gr.layers {
+        if ly.kind != LFM3_SWA { continue }
+        gr.swa_v.write(ly.cache_slot.to_u64() * swa_layer_bytes, data[at..at + swa_layer_bytes].clone())?
+        at += swa_layer_bytes
+    }
+    let head_stride_bytes = lfm3_kv_head_stride_bytes(c, gr.full_cap, gr.kv_q8)
+    let pos_head_bytes = lfm3_kv_pos_head_bytes(c, pos, gr.kv_q8)
+    if want_pos > 0 {
+        for ly in gr.layers {
+            if ly.kind != LFM3_FULL { continue }
+            for h in 0u64..c.kv_heads.to_u64() {
+                gr.full_k.write(ly.cache_slot.to_u64() * full_layer_bytes + h * head_stride_bytes, data[at..at + pos_head_bytes].clone())?
+                at += pos_head_bytes
+            }
+        }
+        for ly in gr.layers {
+            if ly.kind != LFM3_FULL { continue }
+            for h in 0u64..c.kv_heads.to_u64() {
+                gr.full_v.write(ly.cache_slot.to_u64() * full_layer_bytes + h * head_stride_bytes, data[at..at + pos_head_bytes].clone())?
+                at += pos_head_bytes
+            }
+        }
+    }
+    gr.pos = pos
+}
+
+/// Prefills tokens in chunks of 256 without computing logits; call before `step` for the last token.
+pub fn Lfm3Graph.prefill(mut gr: Lfm3Graph, tokens: [u32]) needs { GpuSys } fails { GpuError } {
+    let total = tokens.len()
+    if total == 0 { return }
+    if gr.pos.to_u64() + total > gr.max_ctx.to_u64() {
+        fail GpuError { message: "LFM3 prefill of $total tokens overflows context ${gr.max_ctx}" }
+    }
+    let i: u64 = 0
+    while i < total {
+        let end = if i + LFM3_CHUNK.to_u64() < total { i + LFM3_CHUNK.to_u64() } else { total }
+        let n = (end - i).to_u32()
+        let pos0 = gr.pos
+        gr.put_batch(tokens[i..end], pos0)?
+        let enc = gr.g.begin()?
+        gr.enc_forward(enc, n, pos0, false)?
+        enc.submit()?
+        let _span = enc.wait()?
+        gr.pos = pos0 + n
+        i = end
+    }
+}
+
+/// Split-K launch bands for decode attention, by total tokens so far.
+priv fn lf_dec_splits(total: u32) -> u32 {
+    if total >= 4096u32 { 16u32 } else if total >= 1536u32 { 8u32 } else if total >= 384u32 { 4u32 } else { 1u32 }
+}
+
+/// Runs one token at `pos` through every layer and keeps its logits in the graph.
+/// On Vulkan the step is recorded once per split band and replayed per token
+/// (positions arrive via buffer, grids/push constants are band-constant).
+pub fn Lfm3Graph.step(mut gr: Lfm3Graph, token: u32, pos: u32) needs { GpuSys } fails { GpuError } {
+    gr.put_batch([token], pos)?
+    if gr.template_ok {
+        let need = lf_dec_splits(pos + 1u32)
+        if gr.template is .Some(e) && gr.template_splits == need {
+            e.replay()?
+            let _span = e.wait_keep()?
+            gr.pos = pos + 1
+            return
+        }
+        if gr.template is .Some(e) { e.drop_template()? }
+        gr.template_splits = need
+        let enc = gr.g.begin_persist()?
+        enc.barrier()?
+        gr.enc_forward(enc, 1, pos, true)?
+        enc.end_record()?
+        gr.template = .Some(enc)
+        enc.replay()?
+        let _span = enc.wait_keep()?
+        gr.pos = pos + 1
+        return
+    }
+    let enc = gr.g.begin()?
+    gr.enc_forward(enc, 1, pos, true)?
+    enc.submit()?
+    let _span = enc.wait()?
+    gr.pos = pos + 1
+}
+
+pub fn Lfm3Graph.last_token(gr: Lfm3Graph) -> u32 needs { GpuSys } fails { GpuError } {
+    let bytes: Vec<u8> = Vec.filled(4, 0u8)
+    gr.argmax.read(0, mut bytes)?
+    std.bytes.load_u32_le(bytes, 0)
+}
+
+pub fn Lfm3Graph.logits(gr: Lfm3Graph) -> Vec<f32> needs { GpuSys } fails { GpuError } {
+    lfm3_read_f32(gr.logits, gr.config.n_vocab.to_u64())?
+}
+
+pub fn Lfm3Graph.set_eog(mut gr: Lfm3Graph, ids: Vec<u32>) fails { GpuError } {
+    for id in ids { if id >= gr.config.n_vocab { fail GpuError { message: "end-of-generation token $id is outside vocabulary" } } }
+    gr.eog = ids.clone()
+}
+
+/// Peak resident set size of this process in KiB from /proc/self/status (VmHWM), or 0 where
+/// the file is unavailable (e.g. macOS/Metal).
+priv fn lfm3_peak_rss_kib() -> u64 needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text("/proc/self/status")? } catch {
+        std.sys.IoError { .. } => return 0,
+        std.Malformed { .. } => return 0,
+    }
+    for line in text.split("\n") {
+        if line.starts_with("VmHWM:") {
+            let digits: str = ""
+            for i in 0u64..line.len() {
+                let b = line.byte(i)
+                if b >= 48u8 && b <= 57u8 { digits.push_byte(b) }
+            }
+            return std.num.parse_u64(digits) ?? 0
+        }
+    }
+    0
+}
+
+priv fn lfm3_write_out(text: str) needs { std.sys.Stdio } fails { GpuError } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str(text))? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "cannot write to stdout" }
+    }
+}
+
+priv fn lfm3_read_file(file: str) -> str needs { std.sys.Fs } fails { GpuError } {
+    try { std.sys.Fs.read_text(file)? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "cannot read $file" },
+        std.Malformed { .. } => fail GpuError { message: "$file is not UTF-8" },
+    }
+}
+
+priv fn lfm3_json_ids(ids: [u32]) -> str {
+    let s: str = "["
+    for i in 0u64..ids.len() {
+        if i > 0 { s.push(", ") }
+        s.push("${ids[i]}")
+    }
+    s.push("]")
+    s
+}
+
+
+/// Sampling defaults for the LFM3 family: temperature 0.1, top-k 50, top-p 0.95, and repeat
+/// penalty 1.1. The first, top-k, and penalty come from the official GGUF `general.sampling.*`
+/// metadata; top-p 0.95 matches llama.cpp's default and the BloodLFM reference.
+pub fn lfm3_chat_params() -> SampleParams {
+    SampleParams {
+        temperature: 0.1f32,
+        top_k: 50,
+        top_p: 0.95f32,
+        min_p: 0.0f32,
+        repeat_penalty: 1.1f32,
+        repeat_last_n: 64,
+        seed: 0,
+    }
+}
+
+priv fn lfm3_json_str(s: str) -> str { std.json.encode<str>(s) }
+
+priv fn lfm3_json_str_list(xs: [str]) -> str {
+    let out: str = "["
+    for i in 0u64..xs.len() {
+        if i > 0 { out.push(", ") }
+        out.push(lfm3_json_str(xs[i]))
+    }
+    out.push("]")
+    out
+}
+
+priv fn lfm3_json_calls(names: [str], args: [str]) -> str {
+    let out: str = "["
+    for i in 0u64..names.len() {
+        if i > 0 { out.push(", ") }
+        out.push("{\"name\": ")
+        out.push(lfm3_json_str(names[i]))
+        out.push(", \"arguments\": ")
+        out.push(args[i])
+        out.push("}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn lfm3_parse_tools_file(file: str) -> Vec<str> needs { std.sys.Fs } fails { GpuError } {
+    let text = lfm3_read_file(file)?
+    let v = try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => fail GpuError { message: "tools file $file is not valid JSON" },
+    }
+    let out: Vec<str> = []
+    if v.is_array() {
+        let n = v.len()
+        for k in 0u64..n {
+            let item = try { v.at(k)? } catch { NotFound { .. } => fail GpuError { message: "tools file element $k is missing" } }
+            if !item.is_object() { fail GpuError { message: "each tool must be a JSON object" } }
+            out.push(item.encode())
+        }
+    } else if v.is_object() {
+        out.push(v.encode())
+    } else {
+        fail GpuError { message: "tools file must hold a JSON array of tool objects" }
+    }
+    out
+}
+
+/// LFM3-1.7B / LFM3-1.7B-Cyber generation CLI. Raw prompts are greedy unless a sampling flag is
+/// passed; --chat uses the exact Cyber ChatML/tool template and LFM3 sampling defaults
+/// (T=0.1, top_k=50, repeat=1.1) unless overridden.
+pub fn lfm3_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails { GpuError } {
+    let usage = "usage: blood_cpp lfm3 MODEL (--prompt TEXT | --file FILE) -n N [--ctx N] [--chat] [--system TEXT] [--no-think] [--tools FILE] [--preserve-thinking] [--stop TEXT] [--temp T] [--top-k K] [--top-p P] [--min-p P] [--repeat-penalty R] [--repeat-last-n N] [--seed S] [--ignore-eos] [--json] [--kv-q8] [--cache-dir DIR] [--cache-limit N] [--cache-reserve N]\n  LFM3 generation on Vulkan/CPU; --ctx defaults to 4096 tokens. Raw prompts are greedy unless a sampling flag is given; --chat defaults to T=0.1, top-k 50, repeat penalty 1.1. --kv-q8 uses an opt-in Q8_0 KV cache (Vulkan only, head_dim 128; 132 B vs 256 B per head/slot, ~1.94x smaller; default FP16). --cache-dir enables the BLAKE3 SSD checkpoint cache."
+    if args.len() < 2 { fail GpuError { message: usage } }
+    let model_path = args[1].clone()
+    let prompt: str = ""
+    let file: str = ""
+    let have_prompt = false
+    let have_file = false
+    let n: u32 = 0
+    let have_n = false
+    let ctx: u32 = 4096
+    let ignore_eos = false
+    let json = false
+    let chat = false
+    let system: str = ""
+    let have_system = false
+    let no_think = false
+    let preserve_thinking = false
+    let tools_file: str = ""
+    let have_tools = false
+    let stops: Vec<str> = []
+    let cache_dir: str = ""
+    let cache_limit: u64 = 8_000_000_000
+    let cache_reserve: u64 = 10_000_000_000
+    let kv_q8 = false
+    let sp = lfm3_chat_params()
+    let sampling_any = false
+    let have_seed = false
+    let i: u64 = 2
+    while i < args.len() {
+        let f = args[i].clone()
+        if f == "--ignore-eos" { ignore_eos = true }
+        else if f == "--json" { json = true }
+        else if f == "--chat" { chat = true }
+        else if f == "--no-think" { no_think = true }
+        else if f == "--preserve-thinking" { preserve_thinking = true }
+        else if f == "--kv-q8" { kv_q8 = true }
+        else if i + 1 < args.len() {
+            let v = args[i + 1].clone()
+            if f == "--prompt" { prompt = v; have_prompt = true }
+            else if f == "--file" { file = v; have_file = true }
+            else if f == "--system" { system = v; have_system = true }
+            else if f == "--tools" { tools_file = v; have_tools = true }
+            else if f == "--stop" { stops.push(v) }
+            else if f == "--cache-dir" { cache_dir = v }
+            else if f == "--cache-limit" {
+                cache_limit = std.num.parse_u64(v) catch { _ => fail GpuError { message: "--cache-limit wants a whole number, got $v" } }
+            } else if f == "--cache-reserve" {
+                cache_reserve = std.num.parse_u64(v) catch { _ => fail GpuError { message: "--cache-reserve wants a whole number, got $v" } }
+            } else if f == "-n" {
+                n = std.num.parse_u32(v) catch { _ => fail GpuError { message: "-n wants a number, got $v" } }
+                have_n = true
+            } else if f == "--ctx" {
+                ctx = std.num.parse_u32(v) catch { _ => fail GpuError { message: "--ctx wants a number, got $v" } }
+            } else if f == "--temp" {
+                sp.temperature = std.num.parse_f32(v) catch { _ => fail GpuError { message: "--temp wants a number, got $v" } }
+                sampling_any = true
+            } else if f == "--top-k" {
+                sp.top_k = std.num.parse_u32(v) catch { _ => fail GpuError { message: "--top-k wants a whole number, got $v" } }
+                sampling_any = true
+            } else if f == "--top-p" {
+                sp.top_p = std.num.parse_f32(v) catch { _ => fail GpuError { message: "--top-p wants a number, got $v" } }
+                sampling_any = true
+            } else if f == "--min-p" {
+                sp.min_p = std.num.parse_f32(v) catch { _ => fail GpuError { message: "--min-p wants a number, got $v" } }
+                sampling_any = true
+            } else if f == "--repeat-penalty" {
+                sp.repeat_penalty = std.num.parse_f32(v) catch { _ => fail GpuError { message: "--repeat-penalty wants a number, got $v" } }
+                sampling_any = true
+            } else if f == "--repeat-last-n" {
+                sp.repeat_last_n = std.num.parse_u32(v) catch { _ => fail GpuError { message: "--repeat-last-n wants a whole number, got $v" } }
+                sampling_any = true
+            } else if f == "--seed" {
+                sp.seed = std.num.parse_u64(v) catch { _ => fail GpuError { message: "--seed wants a whole number, got $v" } }
+                sampling_any = true
+                have_seed = true
+            } else { fail GpuError { message: usage } }
+            i += 1
+        } else { fail GpuError { message: usage } }
+        i += 1
+    }
+    if have_prompt == have_file || !have_n || n == 0 { fail GpuError { message: usage } }
+    if (have_system || have_tools || no_think || preserve_thinking) && !chat {
+        fail GpuError { message: "--system, --tools, --no-think, and --preserve-thinking need --chat" }
+    }
+    if !sampling_any && !chat { sp = SampleParams.greedy() }
+    if !sp.is_plain_greedy() && !have_seed { sp.seed = std.perf.now_ns() }
+    let sampling = !sp.is_plain_greedy()
+    let text = if have_prompt { prompt } else { lfm3_read_file(file)? }
+    let g = Gpu.open()?
+    let m = Lfm3Model.open(g, model_path)?
+    let tok = Tokenizer.from_head(m.head)?
+    tok.check_model(m.config.n_vocab)?
+    let ids: Vec<u32> = []
+    if chat {
+        let msgs: Vec<ChatMsg> = []
+        if have_system { msgs.push(ChatMsg { role: ChatRole.System, text: system.clone(), calls: [] }) }
+        msgs.push(ChatMsg { role: ChatRole.User, text: text.clone(), calls: [] })
+        let tool_defs: Vec<str> = if have_tools { lfm3_parse_tools_file(tools_file)? } else { [] }
+        ids = lfm3_chat_encode(tok, msgs, tool_defs, !no_think, preserve_thinking)?
+    } else {
+        ids = tok.encode(text, tok.add_bos)
+    }
+    let np = ids.len()
+    if np == 0 { fail GpuError { message: "the prompt has no tokens" } }
+    if np > ctx.to_u64() { fail GpuError { message: "prompt of $np tokens exceeds --ctx $ctx" } }
+    let gr = Lfm3Graph.open_with(g, m, ctx, kv_q8)?
+    gr.set_eog(tok.eog)?
+    let sampler = Sampler.new(sp)
+    if sampling {
+        for t in ids { sampler.accept(t) }
+    }
+    let t0 = std.perf.now_ns()
+    let last = np - 1
+    let cache_status: str = if cache_dir.is_empty() { "off" } else { "miss" }
+    let cache_key: [u8; 32] = [0x11u8; 32]
+    if !cache_dir.is_empty() {
+        let fd = lfm3_buf_digest(m.buf, m.file_len)?
+        let mid = lfm3_model_id(fd, m.file_len)
+        cache_key = lfm3_prefix_key(mid, ids[0..last])
+        let loaded = lfm3_cache_load(cache_dir, cache_key)
+        if loaded.hit {
+            if try { gr.import_state(loaded.payload)?; true } catch { GpuError { .. } => false } {
+                cache_status = "hit"
+            } else {
+                // Stale or foreign checkpoint format: drop it and recompute the prefix below.
+                lfm3_cache_invalidate(cache_dir, cache_key)
+            }
+        }
+    }
+    if cache_status != "hit" {
+        gr.prefill(ids[0..last])?
+        if !cache_dir.is_empty() {
+            let payload = gr.export_state()?
+            let saved = lfm3_cache_save(cache_dir, cache_limit, cache_reserve, cache_key, payload)
+            if saved != "saved" && saved != "had" { cache_status = "miss:$saved" }
+        }
+    }
+    gr.step(ids[last], last.to_u32())?
+    let t1 = std.perf.now_ns()
+    let mut_pos = np.to_u32()
+    let generated: Vec<u32> = []
+    let dec = Utf8Decoder.new()
+    let reply_text: str = ""
+    let stop_hit = false
+    while generated.len() < n.to_u64() {
+        let t: u32 = 0
+        if sampling {
+            let row = gr.logits()?
+            let mut_row = row
+            if ignore_eos { ban(mut mut_row, tok.eog)? }
+            t = sampler.sample(mut mut_row)?
+            sampler.accept(t)
+        } else {
+            t = gr.last_token()?
+            if ignore_eos && tok.is_eog(t) {
+                let row = gr.logits()?
+                let best: u32 = 0
+                let best_v = std.f32.from_bits(0xFF800000u32)
+                for id in 0u32..m.config.n_vocab {
+                    if !tok.eog.contains(id) && row[id.to_u64()] > best_v { best = id; best_v = row[id.to_u64()] }
+                }
+                t = best
+            }
+        }
+        if !ignore_eos && tok.is_eog(t) { break }
+        generated.push(t)
+        reply_text.push(dec.push(tok.token_bytes(t)))
+        if stops.len() > 0 {
+            if (try reply_text.find(stops[0])) is .Ok(_) { stop_hit = true } else {
+                for k in 1u64..stops.len() {
+                    if !stops[k].is_empty() && (try reply_text.find(stops[k])) is .Ok(_) { stop_hit = true }
+                }
+            }
+            if stop_hit { break }
+        }
+        if generated.len() >= n.to_u64() { break }
+        if mut_pos >= ctx { break }
+        gr.step(t, mut_pos)?
+        mut_pos += 1
+    }
+    reply_text.push(dec.finish())
+    let t2 = std.perf.now_ns()
+    let cut: u64 = reply_text.len()
+    for st in stops {
+        if st.is_empty() { continue }
+        if (try reply_text.find(st)) is .Ok(at) && at < cut { cut = at }
+    }
+    let final_text = if cut < reply_text.len() { reply_text[0..cut].clone() } else { reply_text.clone() }
+    if json {
+        let pms: u64 = (t1 - t0) / 1_000_000
+        let dms: u64 = (t2 - t1) / 1_000_000
+        let ngen: u64 = generated.len()
+        let ptok_s: u64 = if pms > 0 { np * 1000 / pms } else { 0 }
+        let dtok_s: u64 = if dms > 0 { ngen * 1000 / dms } else { 0 }
+        let gbs: u64 = if dms > 0 { m.file_len * ngen * 1000 / dms / 1_000_000_000 } else { 0 }
+        let peak_kib = lfm3_peak_rss_kib()
+        let kv_json: str = if kv_q8 { "true" } else { "false" }
+        let tele = "\"generated\": $ngen, \"prefill_tok_s\": $ptok_s, \"decode_tok_s\": $dtok_s, \"est_decode_gbs\": $gbs, \"model_bytes\": ${m.file_len}, \"peak_rss_kib\": $peak_kib, \"kv_q8\": $kv_json"
+        if chat {
+            let rep = lfm3_parse_reply_from(final_text, !no_think)
+            lfm3_write_out("{\"prompt_ids\": ${lfm3_json_ids(ids)}, \"tokens\": ${lfm3_json_ids(generated)}, \"prompt_tokens\": $np, \"prefill_ms\": $pms, \"decode_ms\": $dms, $tele, \"cache\": \"${cache_status}\", \"content\": ${lfm3_json_str(rep.content)}, \"thinking\": ${lfm3_json_str(rep.thinking)}, \"tool_calls\": ${lfm3_json_calls(rep.tool_names, rep.tool_args_json)}}\n")?
+        } else {
+            lfm3_write_out("{\"prompt_ids\": ${lfm3_json_ids(ids)}, \"tokens\": ${lfm3_json_ids(generated)}, \"prompt_tokens\": $np, \"prefill_ms\": $pms, \"decode_ms\": $dms, $tele, \"cache\": \"${cache_status}\"}\n")?
+        }
+    } else if chat {
+        let rep = lfm3_parse_reply_from(final_text, !no_think)
+        if !rep.content.is_empty() { lfm3_write_out("${rep.content}\n")? }
+        for k in 0u64..rep.tool_names.len() {
+            lfm3_write_out("<tool_call> ${rep.tool_names[k]} ${rep.tool_args_json[k]}\n")?
+        }
+    } else {
+        if !chat { lfm3_write_out(final_text)? }
+        lfm3_write_out("\n")?
+    }
+}

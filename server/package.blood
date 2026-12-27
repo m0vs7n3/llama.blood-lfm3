@@ -1,0 +1,19 @@
+/// The HTTP server. It is a separate binary, so the `blood_cpp` command line stays without `.Net`.
+/// The empty `ffi` block is needed: without it Blood refuses a layer that uses the GPU service.
+Package {
+    name: "llama_blood_server"
+    src: "."
+    entry: "llama_blood_server.main"
+    ffi: Ffi { symbols: [] }
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    test_caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "bcpp", caps: [.Env, .Fs, .Process, .Stdio, .Tty], allow_ffi: true }
+        Dep { name: "gguf", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    batches: [
+        Batch { name: "llama_blood_server", include: ["server/*.blood"], exclude: ["server/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["server/*_tests.blood"] }
+    ]
+}

@@ -1,0 +1,145 @@
+/// `llama-blood-server MODEL`: OpenAI and Anthropic chat APIs on 127.0.0.1.
+namespace llama_blood_server
+
+priv const USAGE: str = "usage: llama-blood-server MODEL [--port N] [--ctx N] [--tail N] [--agents N] [--chat-template NAME] [--no-think] [--allow-origin URL]... [--kv-cache-dir DIR] [--kv-cache-size GB]\n  --port 8080     port on 127.0.0.1, 0 picks a free one\n  --ctx 8192      most tokens in a prompt\n  --tail 1024     private tokens per request: the reply plus up to 256 tokens after the shared prefix\n  --agents 16     requests that run at once, 1 to 16\n  --no-think      Qwen3 answers without thinking first\n  --allow-origin  let web pages of this origin use the server\n  --kv-cache-dir  keep the K and V of prompts in DIR, made mode 0700, to read them back after a restart\n  --kv-cache-size 20  most GB (10^9 bytes) of files in DIR; the oldest go first"
+/// Largest request body.
+priv const MAX_BODY: u64 = 16_777_216
+
+priv struct Flags {
+    model: str
+    port: u16
+    ctx: u32
+    tail: u32
+    agents: u32
+    template: str
+    no_think: bool
+    origins: Vec<str>
+    kv_dir: str
+    kv_gb: u32
+}
+
+priv fn number(flag: str, v: str, lo: u32, hi: u32) -> u32 fails { bcpp.GpuError } {
+    let n = std.num.parse_u32(v) catch { _ => fail bcpp.GpuError { message: "$flag wants a whole number, got $v" } }
+    if n < lo || n > hi { fail bcpp.GpuError { message: "$flag must be from $lo to $hi, got $n" } }
+    n
+}
+
+priv fn parse_flags(args: [str]) -> Flags fails { bcpp.GpuError } {
+    if args.len() == 0 || args[0].starts_with("-") { fail bcpp.GpuError { message: USAGE } }
+    let f = Flags { model: args[0].clone(), port: 8080, ctx: 8192, tail: 1024, agents: 16, template: "", no_think: false, origins: [], kv_dir: "", kv_gb: 20 }
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--no-think" {
+            f.no_think = true
+            continue
+        }
+        if i >= args.len() { fail bcpp.GpuError { message: USAGE } }
+        let v = args[i].clone()
+        i += 1
+        match a {
+            "--port" => f.port = number(a, v, 0, 65535)?.to_u16()
+            "--ctx" => f.ctx = number(a, v, 16, 1_048_576)?
+            "--tail" => f.tail = number(a, v, 64, 1_048_576)?
+            "--agents" => f.agents = number(a, v, 1, 16)?
+            "--chat-template" => f.template = v
+            "--allow-origin" => f.origins.push(v)
+            "--kv-cache-dir" => f.kv_dir = v
+            "--kv-cache-size" => f.kv_gb = number(a, v, 1, 1_000_000)?
+            _ => fail bcpp.GpuError { message: USAGE }
+        }
+    }
+    f
+}
+
+/// The file name without `.gguf`.
+priv fn model_name(path: str) -> str {
+    let i = std.text.rfind(path, "/") ?? std.u64.MAX
+    let name: str = if i == std.u64.MAX { path.clone() } else { path[i + 1..path.len()].clone() }
+    if name.ends_with(".gguf") { name[0..name.len() - 5].clone() } else { name }
+}
+
+/// The cache in `dir`, tied to the exact mapped bytes of the loaded model.
+priv fn open_kv(g: bcpp.Gpu, m: bcpp.Model, dir: str, limit: u64, reserve: u64) -> KvStore needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
+    try {
+        let t0 = std.perf.now_ns()
+        let id = kv_model_id(buf_digest(m.buf, m.file_len)?, m.file_len, KV_VERSION)
+        let ms = (std.perf.now_ns() - t0) / 1_000_000
+        let c = m.config
+        let st = KvStore.open(g, dir, limit, reserve, id, KvShape { layers: c.layers, kv_heads: c.kv_heads, head_dim: c.head_dim })?
+        if std.sys.Fs.stat(dir)?.mode & 63u16 != 0 {
+            std.sys.Stdio.eprintln("kv cache: warning: $dir can be read by other users; cached values can reveal prompts")
+        }
+        std.sys.Stdio.eprintln("kv cache: $dir, ${st.file_count()} files, ${st.bytes() / 1_000_000} of ${limit / 1_000_000} MB, model hashed in $ms ms")
+        st
+    } catch {
+        std.sys.IoError { kind, path: p } => fail bcpp.GpuError { message: "kv cache: $kind $p" },
+        e => fail e,
+    }
+}
+
+pub fn Engine.open(path: str, ctx: u32, tail: u32, agents: u32, template: str, no_think: bool, kv_dir: str, kv_limit: u64, kv_reserve: u64) -> Engine needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
+    let g = bcpp.Gpu.open()?
+    let m = bcpp.Model.open(g, path)?
+    let tok = bcpp.Tokenizer.from_head(m.head)?
+    tok.check_model(m.config.n_vocab)?
+    let style = bcpp.chat_style_for(m.head, template)?
+    let arch = gguf.get_str(m.head, "general.architecture") ?? ""
+    let trained = gguf.get_u32(m.head, "$arch.context_length") ?? ctx
+    let most = std.num.min(ctx, trained)
+    let gr = bcpp.Graph.open(g, m, most, tail, agents)?
+    gr.open_row_sizes()?
+    let widest: u64 = 1
+    for t in tok.vocab { widest = std.num.max(widest, t.len()) }
+    let kv = if kv_dir.is_empty() { KvStore.off() } else { open_kv(g, m, kv_dir, kv_limit, kv_reserve)? }
+    if kv.on() && gr.kv_bytes(KV_BLOCK) != kv.shape.payload() { fail bcpp.GpuError { message: "kv cache: block size does not match the graph" } }
+    Engine {
+        host: Host { tok: move tok, style: style, model: model_name(path), no_think: no_think, ctx: most, widest: widest },
+        gens: [], shared: [], gr: move gr, slots: Vec.filled(agents.to_u64(), 0u64), tail: tail, steps: 1, boot: std.perf.now_ns(),
+        kv: move kv, kv_keys: [], kv_saved: 0, kv_probed: false,
+    }
+}
+
+/// True when the GGUF metadata names the LFM3 hybrid architecture.
+priv fn model_is_lfm3(path: str) -> bool needs { std.sys.Fs } fails { bcpp.GpuError } {
+    let head = bcpp.read_head_file(path)?
+    (gguf.get_str(head, "general.architecture") ?? "") == "lfm3"
+}
+
+priv fn serve(f: Flags) needs { bcpp.GpuSys, std.sys.Host } fails { bcpp.GpuError, std.sys.IoError, http.RouteConflict } {
+    // Free disk space a save leaves, in GB. Only tests change it.
+    let reserve_gb = std.num.parse_u64(std.sys.Env.var("LLAMA_BLOOD_KV_RESERVE_GB") ?? "10") ?? 10
+    let reserve = if reserve_gb > 1_000_000_000 { std.u64.MAX } else { reserve_gb * 1_000_000_000 }
+    let en = Engine.open(f.model, f.ctx, f.tail, f.agents, f.template, f.no_think, f.kv_dir, f.kv_gb.to_u64() * 1_000_000_000, reserve)?
+    let about = "${en.host.model}, context ${en.host.ctx}, ${f.agents} requests at once"
+    let state = std.sync.Shared.new_mutex<Engine>(move en)
+    defer std.sync.Shared.release_mutex<Engine>(move state)
+    let stop = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    defer { stop.close() ?? () }
+    let (srv, h) = http.BoundServer.bind(http.ServerConfig { port: f.port, config: http.Config { max_body: MAX_BODY }, drain_ms: 2000 })?
+    defer h.release()
+    let access = Access { port: h.port(), origins: f.origins.clone() }
+    std.sys.Stdio.eprintln("llama-blood-server: $about\nlistening on http://127.0.0.1:${access.port}")
+    provide { Server(state, access, h), http.WorkerLane.None, http.PipeLane.None, http.SseHub.None, http.Ticker.None } {
+        http.BoundServer.run_on_signals(move srv, stop)?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, bcpp.GpuSys } {
+        try {
+            let f = parse_flags(std.os.args())?
+            if model_is_lfm3(f.model)? {
+                serve_lfm3(f.model, f.ctx, f.no_think, f.port, f.origins)?
+            } else {
+                serve(f)?
+            }
+            0u8
+        } catch {
+            bcpp.GpuError { message } => { std.sys.Stdio.eprintln("error: $message"); 1u8 },
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("error: cannot serve: $kind $path"); 1u8 },
+            e => { std.sys.Stdio.eprintln("error: $e"); 1u8 },
+        }
+    }
+}

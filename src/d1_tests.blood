@@ -1,0 +1,74 @@
+/// Pure tests for the d1-2B read helpers and prompt/group logic that need no model weights.
+namespace bcpp
+
+pub test "d1 numbers and units parse" {
+    assert d1_written_unit("$1,250.50") == .Some("$")
+    assert d1_written_unit("12.5%") == .Some("%")
+    assert d1_written_unit("no money") is .None
+    assert d1_parse_number("$1,250.50", "", false, "") == .Some(1250.5f64)
+    assert d1_parse_number("42", "", false, "") == .Some(42.0f64)
+    assert d1_parse_number("12.5%", "", false, "") == .Some(12.5f64)
+    assert d1_parse_number("(1,250.25)", "", false, "") == .Some(-1250.25f64)
+    assert d1_parse_number("2 million", "", false, "") == .Some(2000000.0f64)
+    assert d1_parse_number("hello", "", false, "") is .None
+}
+
+pub test "d1 dates parse" {
+    assert d1_parse_date("2026-04-03", "") == .Some("2026-04-03")
+    assert d1_parse_date("03/04/2026", "dd/mm/yyyy") == .Some("2026-04-03")
+    assert d1_parse_date("03/04/2026", "") is .None
+    assert d1_parse_date("April 3, 2026", "") == .Some("2026-04-03")
+    assert d1_parse_date("2026年4月3日", "") == .Some("2026-04-03")
+    assert d1_parse_date("2026-04-03T12:30:00", "") == .Some("2026-04-03T12:30:00")
+    assert d1_parse_date("not a date", "") is .None
+}
+
+priv fn d1_test_choice(keys: [str], descs: [str]) -> D1Question {
+    let ks: Vec<str> = []
+    let ds: Vec<str> = []
+    let dn: Vec<bool> = []
+    for i in 0u64..keys.len() { ks.push(keys[i].clone()); ds.push(descs[i].clone()); dn.push(descs[i].is_empty()) }
+    D1Question { name: "t", kind: .Choice, instructions: "?", keys: ks, descs: ds, desc_none: dn, multiple: false, low: 0.0, high: 0.0, step: 0.0, have_step: false, unit: "", have_unit: false, max_blocks: 16, noul_has: false, noul_true: "None", noul_false: "None" }
+}
+
+pub test "d1 python str for non-string question values" {
+    assert d1_py_text(std.json.Value.parse("\"hi\"")?) == "hi"
+    assert d1_py_text(std.json.Value.parse("{\"a\": [1, true, null, \"it's\"]}")?) == "{'a': [1, True, None, \"it's\"]}"
+    assert d1_py_text(std.json.Value.parse("[1.5, 2]")?) == "[1.5, 2]"
+    assert d1_py_text(std.json.Value.parse("\"a\\nb\"")?) == "a\nb"
+    assert d1_py_text(std.json.Value.parse("[[\"x\\ny\"]]")?) == "[['x\\ny']]"
+}
+
+pub test "d1 abstain picks the don't-know option below the share" {
+    let q = d1_test_choice(["Alice", "Bob", "I don't know"], ["", "", ""])
+    let p = D1Params { score_readout: "median", abstain_below: 0.6, have_abstain: true }
+    assert d1_choice_pick(q, [0.4, 0.35, 0.25], p) == 2u64
+    let p2 = D1Params { score_readout: "median", abstain_below: 0.5, have_abstain: true }
+    assert d1_choice_pick(q, [0.4, 0.35, 0.25], p2) == 0u64
+    let off = D1Params { score_readout: "median", abstain_below: 0.0, have_abstain: false }
+    assert d1_choice_pick(q, [0.4, 0.35, 0.25], off) == 0u64
+    let q2 = d1_test_choice(["A", "B", "Unsure"], ["", "", "I do not know!"])
+    assert d1_choice_pick(q2, [0.34, 0.33, 0.33], p) == 2u64
+    let q3 = d1_test_choice(["A", "B"], ["alpha", "beta"])
+    assert d1_choice_pick(q3, [0.4, 0.6], p) == 1u64
+}
+
+pub test "d1 score levels under median mean and argmax" {
+    let probs = [0.1f64, 0.2, 0.4, 0.3]
+    assert d1_score_level(probs, "median") == 2.0
+    assert d1_score_level(probs, "argmax") == 2.0
+    let mean = d1_score_level(probs, "mean")
+    assert mean > 1.89 && mean < 1.91
+    assert d1_score_level([0.7, 0.1, 0.1, 0.1], "median") == 0.0
+    assert d1_score_level([0.7, 0.1, 0.1, 0.1], "argmax") == 0.0
+}
+
+pub test "d1 json string paths align to byte spans" {
+    let text = "{\"a\": \"x\", \"b\": [1, {\"c\": \"y\"}]}"
+    let ps = d1_json_paths(text)
+    assert ps.len() == 2
+    assert ps[0].path == "/a"
+    assert text[ps[0].start..ps[0].end] == "x"
+    assert ps[1].path == "/b/1/c"
+    assert text[ps[1].start..ps[1].end] == "y"
+}

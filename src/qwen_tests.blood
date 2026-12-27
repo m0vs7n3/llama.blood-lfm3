@@ -1,0 +1,295 @@
+/// Loader and tokenizer rules of Qwen3 and scaled Llama files, checked on small GGUF headers built here.
+/// The real files are checked by `tests/verify_v2.sh pr3a`, so these tests need no download.
+namespace bcpp
+
+/// A GGUF header under construction: key-value bytes, tensor table bytes, and their counts.
+priv struct Gg {
+    kv: Vec<u8>
+    n_kv: u64
+    ti: Vec<u8>
+    n_t: u64
+    /// Bytes of tensor data so far.
+    data: u64
+}
+
+priv fn put_u64(mut b: Vec<u8>, v: u64) {
+    b.push_u32_le((v & 0xFFFFFFFF).to_u32())
+    b.push_u32_le((v >> 32).to_u32())
+}
+
+priv fn put_str(mut b: Vec<u8>, s: str) {
+    let raw = std.bytes.of_str(s)
+    put_u64(mut b, raw.len())
+    for x in raw { b.push(x) }
+}
+
+/// Starts a key-value entry with GGUF value type `ty`.
+priv fn Gg.key(mut g: Gg, key: str, ty: u32) {
+    put_str(mut g.kv, key)
+    g.kv.push_u32_le(ty)
+    g.n_kv += 1
+}
+
+priv fn Gg.u32s(mut g: Gg, key: str, v: u32) {
+    g.key(key, 4)
+    g.kv.push_u32_le(v)
+}
+
+priv fn Gg.f32s(mut g: Gg, key: str, v: f32) {
+    g.key(key, 6)
+    g.kv.push_u32_le(v.to_bits())
+}
+
+priv fn Gg.flag(mut g: Gg, key: str, v: bool) {
+    g.key(key, 7)
+    g.kv.push(if v { 1u8 } else { 0u8 })
+}
+
+priv fn Gg.text(mut g: Gg, key: str, v: str) {
+    g.key(key, 8)
+    put_str(mut g.kv, v)
+}
+
+priv fn Gg.texts(mut g: Gg, key: str, vs: [str]) {
+    g.key(key, 9)
+    g.kv.push_u32_le(8)
+    put_u64(mut g.kv, vs.len())
+    for v in vs { put_str(mut g.kv, v) }
+}
+
+priv fn Gg.i32s(mut g: Gg, key: str, vs: [u32]) {
+    g.key(key, 9)
+    g.kv.push_u32_le(5)
+    put_u64(mut g.kv, vs.len())
+    for v in vs { g.kv.push_u32_le(v) }
+}
+
+/// Adds a tensor of F32 (type 0) or F16 (type 1) after the ones before it.
+priv fn Gg.tensor(mut g: Gg, name: str, ty: u32, dims: [u64]) {
+    put_str(mut g.ti, name)
+    g.ti.push_u32_le(dims.len().to_u32())
+    let n: u64 = if ty == 0 { 4 } else { 2 }
+    for d in dims {
+        put_u64(mut g.ti, d)
+        n = n * d
+    }
+    g.ti.push_u32_le(ty)
+    put_u64(mut g.ti, g.data)
+    g.data += (n + 31) / 32 * 32
+    g.n_t += 1
+}
+
+priv fn Gg.new() -> Gg { Gg { kv: [], n_kv: 0, ti: [], n_t: 0, data: 0 } }
+
+priv fn Gg.head(g: Gg) -> Vec<u8> {
+    let b: Vec<u8> = [71u8, 71, 85, 70]
+    b.push_u32_le(3)
+    put_u64(mut b, g.n_t)
+    put_u64(mut b, g.n_kv)
+    for x in g.kv { b.push(x) }
+    for x in g.ti { b.push(x) }
+    while b.len() % 32 != 0 { b.push(0u8) }
+    b
+}
+
+/// The config, or the error text, that `parse_meta` gives for `g`.
+priv fn parsed(g: Gg) -> (str, Option<Config>) {
+    let h = g.head()
+    try {
+        let m = parse_meta(h, h.len() + g.data)?
+        ("none", .Some(m.config))
+    } catch { GpuError { message } => (message, .None) }
+}
+
+priv fn load_error(g: Gg) -> str { parsed(g).0 }
+
+/// Metadata of a one-layer model: width 64, 4 heads, 2 KV heads, head size 32, feed-forward 128.
+priv fn tiny_keys(arch: str) -> Gg {
+    let g = Gg.new()
+    g.text("general.architecture", arch)
+    g.u32s("$arch.block_count", 1)
+    g.u32s("$arch.embedding_length", 64)
+    g.u32s("$arch.feed_forward_length", 128)
+    g.u32s("$arch.attention.head_count", 4)
+    g.u32s("$arch.attention.head_count_kv", 2)
+    g.u32s("$arch.attention.key_length", 32)
+    g.f32s("$arch.rope.freq_base", if arch == "llama" { 500000.0f32 } else { 1000000.0f32 })
+    g.f32s("$arch.attention.layer_norm_rms_epsilon", 0.000001f32)
+    g.u32s("tokenizer.ggml.eos_token_id", 7)
+    g
+}
+
+/// The tensors of that model, without Q/K norms and `rope_freqs`.
+priv fn tiny_tensors(mut g: Gg) {
+    g.tensor("token_embd.weight", 1, [64u64, 300])
+    g.tensor("output_norm.weight", 0, [64u64])
+    g.tensor("blk.0.attn_norm.weight", 0, [64u64])
+    g.tensor("blk.0.attn_q.weight", 1, [64u64, 128])
+    g.tensor("blk.0.attn_k.weight", 1, [64u64, 64])
+    g.tensor("blk.0.attn_v.weight", 1, [64u64, 64])
+    g.tensor("blk.0.attn_output.weight", 1, [128u64, 64])
+    g.tensor("blk.0.ffn_norm.weight", 0, [64u64])
+    g.tensor("blk.0.ffn_gate.weight", 1, [64u64, 128])
+    g.tensor("blk.0.ffn_up.weight", 1, [64u64, 128])
+    g.tensor("blk.0.ffn_down.weight", 1, [128u64, 64])
+}
+
+/// A complete Qwen3 header without BOS.
+priv fn tiny_qwen3() -> Gg {
+    let g = tiny_keys("qwen3")
+    g.flag("tokenizer.ggml.add_bos_token", false)
+    tiny_tensors(mut g)
+    g.tensor("blk.0.attn_q_norm.weight", 0, [32u64])
+    g.tensor("blk.0.attn_k_norm.weight", 0, [32u64])
+    g
+}
+
+test "a Qwen3 header gives a split rotation and needs no BOS ID" {
+    let (e, got) = parsed(tiny_qwen3())
+    assert e == "none"
+    let .Some(c) = got else { assert false; return }
+    assert c.split_rope && c.layers == 1 && c.heads == 4 && c.kv_heads == 2 && c.head_dim == 32
+    assert c.n_vocab == 300 && c.eos == 7 && c.bos == 7
+    let h = tiny_qwen3().head()
+    let m = try { parse_meta(h, h.len() + tiny_qwen3().data)? } catch { GpuError { .. } => { assert false; return } }
+    assert m.weights.rope_freqs.n_in == 0 && m.weights.layers[0].attn_q_norm.n_in == 32 && m.weights.layers[0].attn_k_norm.n_in == 32
+}
+
+test "a model that adds BOS must name it" {
+    let g = tiny_keys("llama")
+    tiny_tensors(mut g)
+    assert load_error(g).contains("missing GGUF key tokenizer.ggml.bos_token_id")
+}
+
+test "Q and K norms must be there with one F32 per head element" {
+    let none = tiny_keys("qwen3")
+    none.flag("tokenizer.ggml.add_bos_token", false)
+    tiny_tensors(mut none)
+    assert load_error(none).contains("missing tensor blk.0.attn_q_norm.weight")
+    let wide = none.clone()
+    wide.tensor("blk.0.attn_q_norm.weight", 0, [64u64])
+    wide.tensor("blk.0.attn_k_norm.weight", 0, [32u64])
+    assert load_error(wide).contains("unexpected shape [64, 1] for blk.0.attn_q_norm.weight, want [32, 1]")
+    let half = none.clone()
+    half.tensor("blk.0.attn_q_norm.weight", 0, [32u64])
+    half.tensor("blk.0.attn_k_norm.weight", 1, [32u64])
+    assert load_error(half).contains("unsupported tensor type 1 (F16) in blk.0.attn_k_norm.weight, want F32")
+}
+
+test "attention bias, duplicate tensors, and uneven heads are refused" {
+    let g = tiny_qwen3()
+    g.tensor("blk.0.attn_q.bias", 0, [128u64])
+    assert load_error(g).contains("attention bias is not supported")
+    let twice = tiny_qwen3()
+    twice.tensor("output_norm.weight", 0, [64u64])
+    assert load_error(twice) != "none"
+    let odd = Gg.new()
+    odd.text("general.architecture", "qwen3")
+    odd.u32s("qwen3.block_count", 1)
+    odd.u32s("qwen3.embedding_length", 64)
+    odd.u32s("qwen3.feed_forward_length", 128)
+    odd.u32s("qwen3.attention.head_count", 5)
+    odd.u32s("qwen3.attention.head_count_kv", 2)
+    tiny_tensors(mut odd)
+    assert load_error(odd).contains("head count 5 is not a multiple of the KV head count 2")
+}
+
+/// A Llama header with a BOS ID and, before its tensors, whatever `scale` names.
+priv fn tiny_llama(scale: str, with_freqs: bool) -> Gg {
+    let g = tiny_keys("llama")
+    g.u32s("tokenizer.ggml.bos_token_id", 6)
+    match scale {
+        "type" => g.text("llama.rope.scaling.type", "linear")
+        "none" => g.text("llama.rope.scaling.type", "none")
+        "factor" => g.f32s("llama.rope.scaling.factor", 8.0f32)
+        "long" => g.u32s("llama.context_length", 131072)
+        "short" => g.u32s("llama.context_length", 8192)
+        _ => {}
+    }
+    tiny_tensors(mut g)
+    if with_freqs { g.tensor("rope_freqs.weight", 0, [16u64]) }
+    g
+}
+
+test "a scaled Llama without rope_freqs is refused, an unscaled one opens" {
+    for scale in ["type", "factor", "long"] {
+        assert load_error(tiny_llama(scale, false)).contains("missing tensor rope_freqs.weight")
+        assert load_error(tiny_llama(scale, true)) == "none"
+    }
+    for scale in ["", "none", "short"] { assert load_error(tiny_llama(scale, false)) == "none" }
+    let .Some(c) = parsed(tiny_llama("", false)).1 else { assert false; return }
+    assert !c.split_rope && c.bos == 6
+}
+
+/// The GPT-2 text of byte `b`.
+priv fn byte_text(b: u32) -> str {
+    let plain = (b >= 33 && b < 127) || (b >= 161 && b < 173) || (b >= 174 && b < 256)
+    let cp = if plain { b } else if b < 33 { 256 + b } else if b < 161 { 256 + 33 + (b - 127) } else { 256 + 67 }
+    let out = std.bytes.Bytes.new()
+    if cp < 0x80 { out.push_bytes([cp.to_u8()]) } else { out.push_bytes([(0xC0 | (cp >> 6)).to_u8(), (0x80 | (cp & 0x3F)).to_u8()]) }
+    out.into_str_lossy()
+}
+
+/// A tokenizer header: 256 bytes, then `ab` 256, `abc` 257, `20` 258, `<think>` 259 (user-defined),
+/// `<pad>` 260 (unused), `<|im_end|>` 261 (control).
+priv fn tiny_vocab(pre: str, merges: [str]) -> Vec<u8> {
+    let toks: Vec<str> = [byte_text(b) for b in 0u32..256]
+    let types: Vec<u32> = Vec.filled(259, 1u32)
+    for t in ["ab", "abc", "20", "<think>", "<pad>", "<|im_end|>"] { toks.push(t.clone()) }
+    for t in [4u32, 5, 3] { types.push(t) }
+    let g = Gg.new()
+    g.text("tokenizer.ggml.pre", pre)
+    g.texts("tokenizer.ggml.tokens", toks)
+    g.i32s("tokenizer.ggml.token_type", types)
+    g.texts("tokenizer.ggml.merges", merges)
+    g.u32s("tokenizer.ggml.eos_token_id", 261)
+    g.flag("tokenizer.ggml.add_bos_token", false)
+    g.head()
+}
+
+priv fn vocab_error(head: [u8]) -> str {
+    try { let _t = Tokenizer.from_head(head)?; "none" } catch { GpuError { message } => message }
+}
+
+test "merges may repeat a token ID but not go back" {
+    assert vocab_error(tiny_vocab("qwen2", ["a b", "ab c", "2 0"])) == "none"
+    // Every split of a token, as Llama 3 files list them.
+    assert vocab_error(tiny_vocab("llama-bpe", ["a b", "ab c", "a bc", "2 0"])) == "none"
+    assert vocab_error(tiny_vocab("qwen2", ["ab c", "a b", "2 0"])).contains("merge 1 is out of token ID order (256 after 257)")
+    assert vocab_error(tiny_vocab("qwen2", ["a b", "x y"])).contains("merge 1 makes a token the vocabulary lacks")
+}
+
+test "the pre-tokenizer name picks the digit rule, and an unknown one is refused" {
+    let ms: Vec<str> = ["a b", "ab c", "2 0"]
+    let q = try { Tokenizer.from_head(tiny_vocab("qwen2", ms))? } catch { GpuError { .. } => { assert false; return } }
+    let l = try { Tokenizer.from_head(tiny_vocab("llama-bpe", ms))? } catch { GpuError { .. } => { assert false; return } }
+    assert q.encode("2026", false) == [50u32, 48, 50, 54]
+    assert l.encode("2026", false) == [258u32, 50, 54]
+    assert vocab_error(tiny_vocab("gpt-2", ms)).contains("unsupported pre-tokenizer gpt-2, want llama-bpe, lfm2, or qwen2")
+}
+
+test "user-defined tokens match in text, unused ones do not, and BOS follows the file" {
+    let t = try { Tokenizer.from_head(tiny_vocab("qwen2", ["a b", "ab c"]))? } catch { GpuError { .. } => { assert false; return } }
+    assert !t.add_bos
+    assert t.encode("abc<think>ab", false) == [257u32, 259, 256]
+    assert t.encode("<pad>", false).len() == 5
+    assert t.special_id("<think>") is .Some(259)
+    assert t.special_id("<pad>") is .None
+    assert t.encode_text("<think>").len() == 7
+    assert t.eog == [261u32]
+}
+
+test "qwen3 fim and repo markers are classified as end-of-generation tokens" {
+    let toks: Vec<str> = [byte_text(b) for b in 0u32..256]
+    let types: Vec<u32> = Vec.filled(256, 1u32)
+    for t in ["<|im_end|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>"] { toks.push(t.clone()); types.push(3u32) }
+    let g = Gg.new()
+    g.text("tokenizer.ggml.pre", "qwen2")
+    g.texts("tokenizer.ggml.tokens", toks)
+    g.i32s("tokenizer.ggml.token_type", types)
+    g.texts("tokenizer.ggml.merges", [])
+    g.u32s("tokenizer.ggml.eos_token_id", 256)
+    g.flag("tokenizer.ggml.add_bos_token", false)
+    let tok = try { Tokenizer.from_head(g.head())? } catch { GpuError { .. } => { assert false; return } }
+    assert tok.eog == [256u32, 257, 258, 259]
+}

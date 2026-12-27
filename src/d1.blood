@@ -1,0 +1,2400 @@
+/// d1-2B (LFM3 decision model): one-pass packed-set forward pass and typed calibrated readouts.
+/// The backbone is the same 24-layer LFM3 graph as src/lfm3.blood; full-attention layers are
+/// bidirectional with the packed-set scope mask, SWA/conv stay causal over the packed sequence.
+namespace bcpp
+
+@derive(Copy, Eq)
+pub enum D1Kind {
+    Noul
+    Choice
+    Score
+    Estimate
+    ReadText
+    ReadNumber
+    ReadDate
+    Box
+    Boxes
+}
+
+pub struct D1Question {
+    pub name: str
+    pub kind: D1Kind
+    pub instructions: str
+    pub keys: Vec<str>
+    pub descs: Vec<str>
+    pub desc_none: Vec<bool>
+    pub multiple: bool
+    pub low: f64
+    pub high: f64
+    pub step: f64
+    pub have_step: bool
+    pub unit: str
+    pub have_unit: bool
+    pub max_blocks: u32
+    pub noul_has: bool
+    pub noul_true: str
+    pub noul_false: str
+}
+
+pub struct D1Table {
+    pub raw: Vec<f32>
+    pub cal: Vec<f32>
+}
+
+pub struct D1Model {
+    pub m: Lfm3Model
+    pub tables: Map<str, D1Table>
+    pub t_noul: f32
+    pub t_choice: f32
+    pub t_score: f32
+}
+
+pub struct D1Alias {
+    pub code: str
+    pub primary: u32
+    pub group: Vec<u32>
+}
+
+pub struct D1Suffix {
+    pub text: str
+    pub offsets: Vec<i64>
+}
+
+pub struct D1GroupTable {
+    pub tokens: Vec<u32>
+    pub offsets: Vec<u32>
+}
+
+priv fn d1_f32_array(head: [u8], key: str) -> Vec<f32> fails { GpuError } {
+    let .Some(a) = gguf.get_array_info(head, key) else {
+        fail GpuError { message: "missing GGUF array $key" }
+    }
+    if a.elem_type != gguf.ValueType.Float32 || a.count % 2 != 0 {
+        fail GpuError { message: "GGUF array $key is not an even Float32 array" }
+    }
+    if a.data_offset + 4 * a.count > head.len() {
+        fail GpuError { message: "GGUF array $key runs past the header" }
+    }
+    let out: Vec<f32> = []
+    for i in 0u64..a.count {
+        let bits = std.bytes.load_u32_le(head, a.data_offset + 4 * i)
+        out.push(std.f32.from_bits(bits))
+    }
+    out
+}
+
+priv fn d1_table(head: [u8], key: str) -> D1Table fails { GpuError } {
+    let flat = d1_f32_array(head, key)?
+    let raw: Vec<f32> = []
+    let cal: Vec<f32> = []
+    let n = flat.len() / 2
+    for i in 0u64..n {
+        raw.push(flat[2 * i])
+        cal.push(flat[2 * i + 1])
+    }
+    D1Table { raw: raw, cal: cal }
+}
+
+pub fn D1Model.open(g: Gpu, path: str) -> D1Model needs { GpuSys } fails { GpuError } {
+    let m = Lfm3Model.open(g, path)?
+    let .Some(dt) = gguf.get_str(m.head, "lfm3.decision.type") else {
+        fail GpuError { message: "not a decision model: missing lfm3.decision.type" }
+    }
+    if dt != "lfm3-d1" { fail GpuError { message: "unsupported decision model $dt, want lfm3-d1" } }
+    let tables: Map<str, D1Table> = Map.new()
+    for name in ["found:text", "found:number", "found:date", "found:box", "box", "estimate", "multiple", "found:boxes", "boxes"] {
+        tables.insert(name.clone(), d1_table(m.head, "lfm3.decision.calibration.$name")?)
+    }
+    let t_noul = gguf.get_f32(m.head, "lfm3.decision.temperature.noul") ?? 1.0f32
+    let t_choice = gguf.get_f32(m.head, "lfm3.decision.temperature.choice") ?? 1.0f32
+    let t_score = gguf.get_f32(m.head, "lfm3.decision.temperature.score") ?? 1.0f32
+    D1Model { m: m, tables: tables, t_noul: t_noul, t_choice: t_choice, t_score: t_score }
+}
+
+// ---------------------------------------------------------------------------
+// Small formatting/JSON helpers
+
+priv fn d1_jstr(s: str) -> str { std.json.encode<str>(s) }
+
+priv fn d1_jf(x: f64) -> str {
+    if !std.f64.is_finite(x) { return "null" }
+    let s: str = ""
+    std.text.push_f64_shortest(mut s, x)
+    s
+}
+
+priv fn d1_trim_fixed(s: str) -> str {
+    if !s.contains(".") { return s.clone() }
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == 48u8 { end -= 1 }
+    if end > 0 && s.byte(end - 1) == 46u8 { end -= 1 }
+    s[0..end].clone()
+}
+
+priv fn d1_exp_of(x: f64) -> i64 {
+    let ax = if x < 0.0 { -x } else { x }
+    let e: i64 = 0
+    let v = ax
+    while v >= 10.0 { v = v / 10.0; e += 1 }
+    while v > 0.0 && v < 1.0 { v = v * 10.0; e -= 1 }
+    e
+}
+
+// Python's f"{x:g}": six significant digits, fixed in [-4, 6), trailing zeros dropped.
+priv fn d1_g(x: f64) -> str {
+    if x == 0.0 { return "0" }
+    let sci = std.text.fmt_f64_sci(x, 5u64)
+    let epos: u64 = sci.len()
+    for i in 0u64..sci.len() { if sci.byte(i) == 101u8 { epos = i; break } }
+    let mant = sci[0..epos].clone()
+    let exp = std.num.parse_i64(sci[epos + 1..sci.len()].clone()) catch { _ => 0i64 }
+    if exp >= -4 && exp < 6 {
+        let dec = (5i64 - exp).to_u64()
+        let s = std.text.fmt_f64_fixed(x, dec)
+        return d1_trim_fixed(s)
+    }
+    let m = d1_trim_fixed(mant)
+    let sign = if exp < 0 { "-" } else { "+" }
+    let ae = if exp < 0 { -exp } else { exp }
+    let digits = if ae < 10 { "0$ae" } else { "$ae" }
+    "${m}e$sign$digits"
+}
+
+priv fn d1_token_str(tok: Tokenizer, id: u32) -> str {
+    let b = tok.token_bytes(id)
+    std.text.from_utf8_slice(b.view_of()) catch { std.Malformed { .. } => "" }
+}
+
+priv fn d1_utf8_step(b: [u8], i: u64) -> u64 {
+    if i >= b.len() { return 0 }
+    let c = b[i]
+    if c < 0x80 { return 1 }
+    if c >= 0xC2 && c < 0xE0 { return 2 }
+    if c >= 0xE0 && c < 0xF0 { return 3 }
+    if c >= 0xF0 && c < 0xF5 { return 4 }
+    1
+}
+
+// Plain user text with a U+200B after the first character of every special token spelling.
+// Offsets map each escaped byte boundary back to the original UTF-8 byte offset.
+priv fn d1_plain_offsets(tok: Tokenizer, text: str) -> (str, Vec<u32>) {
+    let raw = std.bytes.of_str(text)
+    let out: Vec<u8> = []
+    let offs: Vec<u32> = [0u32]
+    let i: u64 = 0
+    let n = raw.len()
+    while i < n {
+        let best: u64 = 0
+        for id in tok.special {
+            let tb = tok.vocab[id.to_u64()]
+            let m = tb.len()
+            if m < 2 || m <= best || i + m > n { continue }
+            let same = true
+            for k in 0u64..m {
+                if raw[i + k] != tb[k] { same = false; break }
+            }
+            if same { best = m }
+        }
+        if best > 1 {
+            let first = d1_utf8_step(raw.view_of(), i)
+            for k in 0u64..first {
+                out.push(raw[i + k])
+                offs.push((i + k + 1).to_u32())
+            }
+            for _z in 0u64..3u64 {
+                out.push(if _z == 0u64 { 0xE2u8 } else if _z == 1u64 { 0x80u8 } else { 0x8Bu8 })
+                offs.push((i + first).to_u32())
+            }
+            for k in first..best {
+                out.push(raw[i + k])
+                offs.push((i + k + 1).to_u32())
+            }
+            i += best
+        } else {
+            let step = d1_utf8_step(raw.view_of(), i)
+            for k in 0u64..step {
+                out.push(raw[i + k])
+                offs.push((i + k + 1).to_u32())
+            }
+            i += step
+        }
+    }
+    let s = std.text.from_utf8_slice(out.view_of()) catch { std.Malformed { .. } => "" }
+    (s, offs)
+}
+
+priv fn d1_plain(tok: Tokenizer, text: str) -> str {
+    let (s, _o) = d1_plain_offsets(tok, text)
+    s
+}
+
+priv fn d1_put_pretty(v: std.json.Value, level: u64, mut out: str) {
+    match v {
+        .Null => out.push("null"),
+        .Bool { value } => out.push(if value { "true" } else { "false" }),
+        .Number { .. } => out.push(v.encode()),
+        .Str { value } => out.push(d1_jstr(value)),
+        .List { items } => {
+            if items.len() == 0 { out.push("[]"); return }
+            out.push("[\n")
+            for i in 0u64..items.len() {
+                if i > 0 { out.push(",\n") }
+                for _s in 0u64..(level + 1) * 2 { out.push(" ") }
+                d1_put_pretty(items[i], level + 1, mut out)
+            }
+            out.push("\n")
+            for _s in 0u64..level * 2 { out.push(" ") }
+            out.push("]")
+        }
+        .Object { keys, values } => {
+            if keys.len() == 0 { out.push("{}"); return }
+            out.push("{\n")
+            for i in 0u64..keys.len() {
+                if i > 0 { out.push(",\n") }
+                for _s in 0u64..(level + 1) * 2 { out.push(" ") }
+                out.push(d1_jstr(keys[i]))
+                out.push(": ")
+                d1_put_pretty(values[i], level + 1, mut out)
+            }
+            out.push("\n")
+            for _s in 0u64..level * 2 { out.push(" ") }
+            out.push("}")
+        }
+    }
+}
+
+priv fn d1_pretty(v: std.json.Value) -> str {
+    let s: str = ""
+    d1_put_pretty(v, 0, mut s)
+    s
+}
+
+priv fn d1_state_block(v: std.json.Value, have_state: bool) -> str {
+    if !have_state || v.is_null() { return "" }
+    let s: str = ""
+    match v {
+        .Str { value } => s.push(value),
+        _ => s.push(d1_pretty(v)),
+    }
+    s.push("\n\n")
+    s
+}
+
+priv fn d1_state_text(v: std.json.Value, have_state: bool) -> str {
+    let b = d1_state_block(v, have_state)
+    if b.len() >= 2 { return b[0..b.len() - 2].clone() }
+    b
+}
+
+priv fn d1_hex_fixed(n: u64, width: u64) -> str {
+    let digits: str = "0123456789abcdef"
+    let out: str = ""
+    let p: u64 = 1
+    let k: u64 = 0
+    while k < width { p *= 16; k += 1 }
+    while p > 1 {
+        p /= 16
+        let d = (n / p) % 16
+        out.push(digits[d..d + 1].clone())
+    }
+    out
+}
+
+priv fn d1_cp_at(b: [u8], i: u64) -> (u64, u64) {
+    let c0 = b[i].to_u64()
+    if c0 < 0x80 { return (c0, i + 1) }
+    let n: u64 = if c0 >= 0xF0 { 4 } else if c0 >= 0xE0 { 3 } else if c0 >= 0xC0 { 2 } else { 1 }
+    let cp: u64 = if n == 4 { c0 & 0x07 } else if n == 3 { c0 & 0x0F } else if n == 2 { c0 & 0x1F } else { c0 }
+    let k: u64 = 1
+    while k < n {
+        if i + k >= b.len() { break }
+        cp = cp * 64 + (b[i + k].to_u64() & 0x3F)
+        k += 1
+    }
+    let next = if i + n <= b.len() { i + n } else { b.len() }
+    (cp, next)
+}
+
+priv fn d1_py_printable(cp: u64) -> bool {
+    // Ranges mirror llama.cpp decision_py_is_printable (python str.isprintable, common cases).
+    if cp <= 0xA0 || cp == 0xAD || cp == 0x1680 { return false }
+    if cp >= 0x2000 && cp <= 0x200F { return false }
+    if cp >= 0x2028 && cp <= 0x202F { return false }
+    if cp >= 0x205F && cp <= 0x206F { return false }
+    if cp == 0x3000 || cp == 0xFEFF { return false }
+    if cp >= 0xFFF9 && cp <= 0xFFFB { return false }
+    if cp >= 0xE000 && cp <= 0xF8FF { return false }
+    if cp >= 0xF0000 { return false }
+    true
+}
+
+priv fn d1_py_quote(s: str) -> str {
+    let q = if s.contains("'") && !s.contains("\"") { "\"" } else { "'" }
+    let b = std.bytes.of_str(s)
+    let out: str = q.clone()
+    let i: u64 = 0
+    while i < b.len() {
+        let (cp, next) = d1_cp_at(b, i)
+        if cp == q.byte(0).to_u64() || cp == 92 {
+            out.push("\\")
+            out.push(s[i..next].clone())
+        } else if cp == 9 {
+            out.push("\\t")
+        } else if cp == 10 {
+            out.push("\\n")
+        } else if cp == 13 {
+            out.push("\\r")
+        } else if cp < 0x20 || cp == 0x7F {
+            out.push("\\x")
+            out.push(d1_hex_fixed(cp, 2))
+        } else if cp < 0x7F || d1_py_printable(cp) {
+            out.push(s[i..next].clone())
+        } else if cp <= 0xFF {
+            out.push("\\x")
+            out.push(d1_hex_fixed(cp, 2))
+        } else if cp <= 0xFFFF {
+            out.push("\\u")
+            out.push(d1_hex_fixed(cp, 4))
+        } else {
+            out.push("\\U")
+            out.push(d1_hex_fixed(cp, 8))
+        }
+        i = next
+    }
+    out.push(q)
+    out
+}
+
+priv fn d1_py_repr(v: std.json.Value) -> str {
+    match v {
+        .Null => "None",
+        .Bool { value } => if value { "True" } else { "False" },
+        .Str { value } => d1_py_quote(value),
+        .Number { .. } => v.encode(),
+        .List { items } => {
+            let out: str = "["
+            for i in 0u64..items.len() {
+                if i > 0 { out.push(", ") }
+                out.push(d1_py_repr(items[i].clone()))
+            }
+            out.push("]")
+            out
+        }
+        .Object { keys, values } => {
+            let out: str = "{"
+            for i in 0u64..keys.len() {
+                if i > 0 { out.push(", ") }
+                out.push(d1_py_quote(keys[i]))
+                out.push(": ")
+                out.push(d1_py_repr(values[i].clone()))
+            }
+            out.push("}")
+            out
+        }
+    }
+}
+
+/// Python `str()` of a JSON value, as the d1 prompt writes non-string question values:
+/// strings stay as themselves, everything else is its Python `repr()`.
+pub fn d1_py_text(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        _ => d1_py_repr(v),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Question parsing
+
+// (instructions are read with d1_py_text in d1_parse_question; non-string values are written as Python str().)
+
+priv fn d1_number_val(v: std.json.Value, what: str) -> f64 fails { GpuError } {
+    let .Some(x) = v.as_f64() else { fail GpuError { message: "$what must be a number" } }
+    x
+}
+
+priv fn d1_parse_question(name: str, v: std.json.Value) -> D1Question fails { GpuError } {
+    if !v.is_object() { fail GpuError { message: "question $name must be a JSON object" } }
+    let kind_s: str = "choice"
+    if v.get_view("type") is .Some(tv) {
+        if tv.as_str() is .Some(sv) { kind_s = sv }
+    }
+    let instructions: str = if v.get_view("instructions") is .Some(iv) {
+        if iv.is_null() { fail GpuError { message: "question $name needs \"instructions\"" } }
+        if iv.as_str() is .Some(ist) {
+            if ist.trim().is_empty() { fail GpuError { message: "question $name \"instructions\" must not be blank" } }
+        }
+        if iv.is_object() {
+            if iv.get_view("type") is .Some(tv) {
+                if tv.as_str() is .Some(ts) && ts == "input_audio" {
+                    fail GpuError { message: "question $name has spoken (audio) instructions, which need audio input this build does not take" }
+                }
+            }
+        }
+        d1_py_text(iv.to_owned())
+    } else {
+        fail GpuError { message: "question $name needs \"instructions\"" }
+    }
+    let keys: Vec<str> = []
+    let descs: Vec<str> = []
+    let desc_none: Vec<bool> = []
+    let kind: D1Kind = match kind_s {
+        "noul" => D1Kind.Noul,
+        "choice" => D1Kind.Choice,
+        "score" => D1Kind.Score,
+        "number" => if v.get_view("range") is .Some(_) { D1Kind.Estimate } else { D1Kind.ReadNumber },
+        "text" => D1Kind.ReadText,
+        "date" => D1Kind.ReadDate,
+        "box" => D1Kind.Box,
+        "boxes" => D1Kind.Boxes,
+        _ => fail GpuError { message: "question $name has unknown type \"$kind_s\"" },
+    }
+    let multiple = match v.get_view("multiple") {
+        .Some(m) => m.as_bool() ?? false,
+        .None => false,
+    }
+    if multiple && kind != D1Kind.Choice {
+        fail GpuError { message: "question $name \"multiple\" belongs to a choice" }
+    }
+    if kind != D1Kind.Estimate {
+        if v.get_view("step") is .Some(_) { fail GpuError { message: "question $name \"step\" needs a \"range\"" } }
+    }
+    match kind {
+        .Choice => {
+            if v.get_view("criteria") is .Some(c) {
+                match c {
+                    .Object { keys: ks, values: vs } => {
+                        for i in 0u64..ks.len() {
+                            keys.push(ks[i].clone())
+                            match vs[i].as_str() {
+                                .Some(d) => { descs.push(d); desc_none.push(false) }
+                                .None => {
+                                    if vs[i].is_null() { descs.push(""); desc_none.push(true) }
+                                    else { descs.push(d1_py_text(vs[i].clone())); desc_none.push(false) }
+                                }
+                            }
+                        }
+                    }
+                    _ => fail GpuError { message: "question $name choice needs a criteria object" },
+                }
+            }
+            if keys.len() == 0 { fail GpuError { message: "question $name choice needs options" } }
+        }
+        .Noul => {
+            if v.get_view("criteria") is .Some(c) {
+                match c {
+                    .Object { .. } => {},
+                    _ => fail GpuError { message: "question $name noul criteria must be an object" },
+                }
+            }
+        }
+        .Score => {
+            let .Some(c) = v.get_view("criteria") else { fail GpuError { message: "question $name score needs criteria" } }
+            match c {
+                .List { items } => {
+                    for i in 0u64..items.len() {
+                        let .Some(sv) = items[i].as_str() else { fail GpuError { message: "question $name score levels must be strings" } }
+                        keys.push(sv)
+                    }
+                }
+                _ => fail GpuError { message: "question $name score criteria must be a list" },
+            }
+            if keys.len() < 2 || keys.len() > 10 { fail GpuError { message: "question $name score needs 2 to 10 levels" } }
+        }
+        _ => {}
+    }
+    // Re-read noul criteria safely (kept simple by scanning again).
+    let noul_has = false
+    let noul_true: str = "None"
+    let noul_false: str = "None"
+    if kind == D1Kind.Noul {
+        if v.get_view("criteria") is .Some(c) {
+            match c {
+                .Object { keys: ks, values: vs } => {
+                    if ks.len() > 0 { noul_has = true }
+                    for i in 0u64..ks.len() {
+                        if ks[i] == "true" { noul_true = d1_py_text(vs[i].clone()) }
+                        else if ks[i] == "false" { noul_false = d1_py_text(vs[i].clone()) }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let low: f64 = 0.0
+    let high: f64 = 0.0
+    let step: f64 = 0.0
+    let have_step = false
+    if kind == D1Kind.Estimate {
+        let .Some(r) = v.get_view("range") else { fail GpuError { message: "question $name estimate needs range" } }
+        match r {
+            .List { items } => {
+                if items.len() != 2 { fail GpuError { message: "question $name range must have two values" } }
+                low = d1_number_val(items[0], "question $name low")?
+                high = d1_number_val(items[1], "question $name high")?
+            }
+            _ => fail GpuError { message: "question $name range must be a list" },
+        }
+        if !(low < high) { fail GpuError { message: "question $name range must run low to high" } }
+        if v.get_view("step") is .Some(sv) {
+            step = d1_number_val(sv, "question $name step")?
+            if !(step > 0.0) { fail GpuError { message: "question $name step must be positive" } }
+            let n_steps = (high - low) / step
+            let rounded = std.f64.round(n_steps)
+            let scale = if n_steps > rounded { n_steps } else { rounded }
+            let diff = if n_steps > rounded { n_steps - rounded } else { rounded - n_steps }
+            if !(rounded >= 1.0) || diff > 0.000000001 * scale {
+                fail GpuError { message: "question $name \"step\" must divide the range" }
+            }
+            have_step = true
+        }
+    }
+    let unit: str = ""
+    let have_unit = false
+    if v.get_view("unit") is .Some(uv) {
+        if !uv.is_null() {
+            let .Some(us) = uv.as_str() else { fail GpuError { message: "question $name \"unit\" must be text" } }
+            unit = us
+            have_unit = true
+        }
+    }
+    let max_blocks: u32 = 16
+    if kind == D1Kind.Boxes {
+        if v.get_view("max") is .Some(mv) {
+            let .Some(mu) = mv.as_u64() else { fail GpuError { message: "question $name boxes max must be a whole number from 1 to 16" } }
+            if mu < 1 || mu > 16 { fail GpuError { message: "question $name boxes max must be a whole number from 1 to 16" } }
+            max_blocks = mu.to_u32()
+        }
+    } else if v.get_view("max") is .Some(_) {
+        fail GpuError { message: "question $name \"max\" belongs to a boxes question" }
+    }
+    // Unused noul locals from the first pass are overwritten below if needed.
+    D1Question {
+        name: name.clone(), kind: kind, instructions: instructions,
+        keys: keys, descs: descs, desc_none: desc_none, multiple: multiple,
+        low: low, high: high, step: step, have_step: have_step,
+        unit: unit, have_unit: have_unit, max_blocks: max_blocks,
+        noul_has: noul_has, noul_true: noul_true, noul_false: noul_false,
+    }
+}
+
+priv fn d1_parse_questions(v: std.json.Value) -> Vec<D1Question> fails { GpuError } {
+    let out: Vec<D1Question> = []
+    match v {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                out.push(d1_parse_question(keys[i], values[i])?)
+            }
+        }
+        .List { items } => {
+            for i in 0u64..items.len() {
+                out.push(d1_parse_question("${i}", items[i])?)
+            }
+        }
+        _ => fail GpuError { message: "questions must be an object or array" },
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tokenizer alias/grid helpers
+
+priv fn d1_is_alpha(b: u8) -> bool { (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) }
+
+priv fn d1_letter(i: u32) -> str {
+    let s: str = ""
+    s.push_byte((65u32 + i).to_u8())
+    s
+}
+
+priv fn d1_option_codes(labels: [str]) -> Vec<str> {
+    let all_alpha = labels.len() > 0
+    for l in labels {
+        if l.len() != 1 || !d1_is_alpha(l.byte(0)) { all_alpha = false }
+    }
+    let out: Vec<str> = []
+    if all_alpha {
+        for l in labels { out.push(l.clone()) }
+        return out
+    }
+    if labels.len() <= 26 {
+        for i in 0u32..labels.len().to_u32() { out.push(d1_letter(i)) }
+        return out
+    }
+    for i in 0u32..26u32 { out.push(d1_letter(i)) }
+    for a in 0u32..26u32 {
+        for b in 0u32..26u32 {
+            if out.len() >= labels.len() { return out }
+            let s = d1_letter(a)
+            let t = d1_letter(b)
+            out.push("$s$t")
+        }
+    }
+    out
+}
+
+priv fn d1_single_id(tok: Tokenizer, raw: str) -> Option<u32> {
+    let ids = tok.encode_text(raw)
+    if ids.len() == 1 { return .Some(ids[0]) }
+    .None
+}
+
+priv fn d1_fallback_pool() -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u32..26u32 { out.push(d1_letter(i)) }
+    for i in 0u32..100u32 { out.push(if i < 10 { "0$i" } else { "$i" }) }
+    for i in 0u32..26u32 {
+        let s: str = ""
+        s.push_byte((97u32 + i).to_u8())
+        out.push(s)
+    }
+    for i in 0u32..200u32 { out.push("#$i") }
+    for a in 0u32..26u32 {
+        for b in 0u32..26u32 {
+            let s = d1_letter(a)
+            let t = d1_letter(b)
+            out.push("$s$t")
+        }
+    }
+    out
+}
+
+priv fn d1_aliases(tok: Tokenizer, labels: [str]) -> Vec<D1Alias> {
+    let codes = d1_option_codes(labels)
+    let used: Vec<u32> = []
+    let out: Vec<D1Alias> = []
+    let pool: Vec<str> = []
+    let pool_built = false
+    for code in codes {
+        let code_label: str = code.clone()
+        let primary: u32 = 0
+        let found = false
+        if d1_single_id(tok, code) is .Some(id) && !used.contains(id) {
+            primary = id
+            found = true
+        } else {
+            if !pool_built { pool = d1_fallback_pool(); pool_built = true }
+            for cand in pool {
+                if d1_single_id(tok, cand) is .Some(cid) && !used.contains(cid) {
+                    code_label = cand.clone()
+                    primary = cid
+                    found = true
+                    break
+                }
+            }
+        }
+        if !found { continue }
+        used.push(primary)
+        let group: Vec<u32> = [primary]
+        let spaced = " "
+        spaced.push(code_label)
+        if d1_single_id(tok, spaced) is .Some(sid) && sid != primary { group.push(sid) }
+        out.push(D1Alias { code: code_label, primary: primary, group: group })
+    }
+    out
+}
+
+priv fn d1_number_groups(tok: Tokenizer, values: [f64], scale: f64) -> Option<Vec<Vec<u32>>> {
+    let out: Vec<Vec<u32>> = []
+    for v in values {
+        let x = v * scale
+        let n = std.f64.round(x)
+        if x - n > 1.0e-6 || n - x > 1.0e-6 || n < 0.0 { return .None }
+        let ns: str = ""
+        std.text.push_i64(mut ns, n.to_i64())
+        let ids = tok.encode_text(ns)
+        if ids.len() != 1 { return .None }
+        let group: Vec<u32> = [ids[0]]
+        let spaced = " "
+        spaced.push(ns)
+        if d1_single_id(tok, spaced) is .Some(sid) && sid != ids[0] { group.push(sid) }
+        out.push(group)
+    }
+    .Some(out)
+}
+
+priv fn d1_grid_values(low: f64, high: f64, size: u32) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let n = size.to_u64()
+    let step = (high - low) / (n - 1).to_f64()
+    for i in 0u64..n {
+        if i + 1 == n { out.push(high) }
+        else { out.push(low + i.to_f64() * step) }
+    }
+    out
+}
+
+priv fn d1_edge_values(numbers: bool) -> Vec<f64> {
+    if numbers {
+        let out: Vec<f64> = []
+        for i in 0u64..999u64 { out.push(i.to_f64() * 0.001) }
+        out.push(0.999)
+        return out
+    }
+    d1_grid_values(0.0, 1.0, 128)
+}
+
+priv fn d1_edge_numbers_ok(tok: Tokenizer) -> bool {
+    let vals = d1_edge_values(true)
+    match d1_number_groups(tok, vals, 1000.0) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn d1_estimate_n(q: D1Question) -> u32 {
+    if !q.have_step { return 128u32 }
+    let x = (q.high - q.low) / q.step
+    let n = std.f64.round(x).to_i64() + 1
+    if n > 128 { 128u32 } else if n < 2 { 2u32 } else { n.to_u32() }
+}
+
+priv fn d1_estimate_groups(tok: Tokenizer, q: D1Question) -> (Vec<Vec<u32>>, bool, Vec<str>) {
+    let n = d1_estimate_n(q)
+    let vals = d1_grid_values(q.low, q.high, n)
+    // number path (d1_numbers=true, integer grid, single-token numbers)
+    if d1_number_groups(tok, vals, 1.0) is .Some(g) { return (g, true, []) }
+    // fallback grid_question: Score for <=10 levels (digits), Choice otherwise
+    let groups: Vec<Vec<u32>> = []
+    let codes: Vec<str> = []
+    if n <= 10 {
+        for i in 0u32..n {
+            let s = "${i}"
+            let ids = tok.encode_text(s)
+            if ids.len() == 1 { groups.push([ids[0]]); codes.push(s) }
+        }
+    } else {
+        let labels: Vec<str> = []
+        for i in 0u32..n { labels.push("${i}") }
+        let al = d1_aliases(tok, labels)
+        for a in al { groups.push(a.group.clone()); codes.push(a.code.clone()) }
+    }
+    (groups, false, codes)
+}
+
+priv fn d1_edge_groups(tok: Tokenizer, numbers: bool) -> Vec<Vec<u32>> {
+    let vals = d1_edge_values(numbers)
+    if numbers {
+        match d1_number_groups(tok, vals, 1000.0) {
+            .Some(g) => return g,
+            .None => {}
+        }
+    }
+    let labels: Vec<str> = []
+    for i in 0u32..128u32 { labels.push("${i}") }
+    let al = d1_aliases(tok, labels)
+    let out: Vec<Vec<u32>> = []
+    for a in al { out.push(a.group.clone()) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Prompt construction (systemone template semantics)
+
+priv fn d1_choice_desc(q: D1Question, i: u64) -> str {
+    if !q.desc_none[i] && !q.descs[i].is_empty() { return q.descs[i].clone() }
+    q.keys[i].replace("_", " ")
+}
+
+priv fn d1_qtype_name(k: D1Kind) -> str {
+    match k {
+        .ReadText => "text",
+        .ReadNumber => "number",
+        .ReadDate => "date",
+        _ => "",
+    }
+}
+
+priv fn d1_edge_legend(tok: Tokenizer, numbers: bool) -> str {
+    if numbers {
+        return "Each edge is a number from 0 to 999, in thousandths of the picture: top and bottom from its top edge, left and right from its left edge."
+    }
+    let labels: Vec<str> = []
+    for i in 0u32..128u32 { labels.push("${i}") }
+    let al = d1_aliases(tok, labels)
+    let first = if al.len() > 0 { al[0].code.clone() } else { "A" }
+    let last = if al.len() > 0 { al[al.len() - 1].code.clone() } else { "A" }
+    "Each edge is a code on a 128-value scale: $first is 0 (top or left), $last is 1 (bottom or right). Values are equally spaced."
+}
+
+pub fn d1_question_block(tok: Tokenizer, q: D1Question) -> str {
+    let said = d1_plain(tok, q.instructions)
+    match q.kind {
+        .Box => {
+            let numbers = d1_edge_numbers_ok(tok)
+            let one = if numbers { "one number" } else { "one code" }
+            let legend = d1_edge_legend(tok, numbers)
+            "$said\n\nPresence is yes or no. $legend Reply with yes or no at present, then $one at top, bottom, left and right."
+        }
+        .Boxes => {
+            let numbers = d1_edge_numbers_ok(tok)
+            let legend = d1_edge_legend(tok, numbers)
+            "$said\n\nEvery one of them, 16 at most, in reading order (left edge, then top). Present k is yes when there are at least k. $legend Reply with yes or no at each present, then its top, bottom, left and right."
+        }
+        .Estimate => {
+            let n = d1_estimate_n(q)
+            let vals = d1_grid_values(q.low, q.high, n)
+            let gstep = (q.high - q.low) / (n - 1).to_f64()
+            let unit = if q.have_unit { " ${d1_plain(tok, q.unit)}" } else { "" }
+            let low = d1_g(q.low)
+            let high = d1_g(q.high)
+            let step = d1_g(gstep)
+            if d1_number_groups(tok, vals, 1.0) is .Some(_) {
+                return "$said\n\nEstimate from $low to $high$unit, in steps of $step. Reply with the number only."
+            }
+            let (groups, is_score, codes) = d1_estimate_groups(tok, q)
+            let _ = groups
+            let c0 = if codes.len() > 0 { codes[0].clone() } else { "0" }
+            let cl = if codes.len() > 0 { codes[codes.len() - 1].clone() } else { "0" }
+            "$said\n\nEstimate from $low to $high$unit on $n equally spaced values, step $step: $c0 is $low, $cl is $high. Reply with the code only."
+        }
+        .ReadText | .ReadNumber | .ReadDate => {
+            let tn = d1_qtype_name(q.kind)
+            let _ = tn
+            let unit = if q.kind == D1Kind.ReadNumber && q.have_unit && !q.unit.is_empty() {
+                let u = d1_plain(tok, q.unit)
+                " (unit: $u)"
+            } else { "" }
+            "$said\n\nRead the $tn$unit from the state, or nothing if it is absent."
+        }
+        .Choice => {
+            if q.multiple {
+                let lines: Vec<str> = []
+                for i in 0u64..q.keys.len() {
+                    let name = d1_jstr(q.keys[i])
+                    let desc = if !q.desc_none[i] && !q.descs[i].is_empty() { q.descs[i].clone() } else { q.keys[i].clone() }
+                    lines.push("$name: $desc")
+                }
+                return "$said\n\nOptions:\n${std.text.join(lines, "\n")}\n\nReply with yes or no for each option."
+            }
+            let al = d1_aliases(tok, q.keys)
+            let lines: Vec<str> = []
+            for i in 0u64..al.len() {
+                let desc = d1_choice_desc(q, i)
+                lines.push("${al[i].code} $desc")
+            }
+            "$said\n\nOptions:\n${std.text.join(lines, "\n")}\n\nReply with the option code only."
+        }
+        .Noul => {
+            let extra: str = ""
+            if q.noul_has {
+                extra = "\nYes: ${q.noul_true}\nNo: ${q.noul_false}"
+            }
+            "$said$extra\n\nReply with yes or no only."
+        }
+        .Score => {
+            let lines: Vec<str> = []
+            for i in 0u64..q.keys.len() { lines.push("$i ${q.keys[i]}") }
+            let last = q.keys.len() - 1
+            "$said\n\n${std.text.join(lines, "\n")}\n\nReply with a single digit 0-$last only."
+        }
+    }
+}
+
+priv fn d1_markers(q: D1Question) -> Vec<str> {
+    let names: Vec<str> = []
+    match q.kind {
+        .ReadText | .ReadNumber | .ReadDate => {
+            names.push("start")
+            names.push("end")
+        }
+        .Box => {
+            names.push("present")
+            for e in ["top", "bottom", "left", "right"] { names.push(e.clone()) }
+        }
+        .Boxes => {
+            for b in 1u32..q.max_blocks + 1u32 {
+                names.push("present $b")
+                for e in ["top", "bottom", "left", "right"] { names.push("$e $b") }
+            }
+        }
+        .Choice => {
+            if q.multiple {
+                for k in q.keys { names.push(d1_jstr(k)) }
+            }
+        }
+        _ => {}
+    }
+    names
+}
+
+priv fn d1_slots_count(tok: Tokenizer, q: D1Question) -> u32 {
+    match q.kind {
+        .ReadText | .ReadNumber | .ReadDate => 2
+        .Box => 5
+        .Boxes => 5 * q.max_blocks
+        .Choice => if q.multiple { q.keys.len().to_u32() } else { 1 },
+        _ => 1,
+    }
+}
+
+priv fn d1_suffix_layout(tok: Tokenizer, q: D1Question) -> D1Suffix {
+    let body = d1_plain(tok, d1_question_block(tok, q))
+    let lead = "<think></think>"
+    let head = body
+    head.push("<|im_end|>\n<|im_start|>assistant\n")
+    head.push(lead)
+    let markers = d1_markers(q)
+    if markers.len() == 0 {
+        return D1Suffix { text: head, offsets: [0i64] }
+    }
+    let text = head.clone()
+    let ends: Vec<u64> = []
+    for i in 0u64..markers.len() {
+        if i > 0 { text.push("\n") }
+        text.push(d1_plain(tok, markers[i]))
+        text.push(":")
+        ends.push(text.len())
+    }
+    if q.kind == D1Kind.Boxes && q.max_blocks < 16 {
+        let probe = text.clone()
+        probe.push("\n")
+        let tid = tok.encode(probe, false)
+        if tid.len() > 0 {
+            let last_txt = d1_token_str(tok, tid[tid.len() - 1])
+            if last_txt.trim().ends_with(":") { text.push("\n") }
+        }
+    }
+    let ids = tok.encode(text, false)
+    let n = ids.len()
+    let cum: Vec<u64> = []
+    let acc: u64 = 0
+    for id in ids {
+        acc += tok.token_bytes(id).len()
+        cum.push(acc)
+    }
+    let offsets: Vec<i64> = []
+    for e in ends {
+        let target = e - 1
+        let idx: u64 = n
+        for t in 0u64..n {
+            if cum[t] > target { idx = t; break }
+        }
+        offsets.push(idx.to_i64() - (n - 1).to_i64())
+    }
+    D1Suffix { text: text, offsets: offsets }
+}
+
+// Groups of token ids in readout order for one question (flattened with offsets).
+pub fn d1_question_groups(tok: Tokenizer, q: D1Question) -> D1GroupTable {
+    let tokens: Vec<u32> = []
+    let offsets: Vec<u32> = [0u32]
+    match q.kind {
+        .Noul => {
+            let yes: Vec<u32> = []
+            for raw in ["yes", "Yes", "YES"] {
+                if d1_single_id(tok, raw) is .Some(id) && !yes.contains(id) { yes.push(id) }
+            }
+            let no: Vec<u32> = []
+            for raw in ["no", "No", "NO"] {
+                if d1_single_id(tok, raw) is .Some(id) && !no.contains(id) { no.push(id) }
+            }
+            for id in yes { tokens.push(id) }
+            offsets.push(tokens.len().to_u32())
+            for id in no { tokens.push(id) }
+            offsets.push(tokens.len().to_u32())
+        }
+        .Score => {
+            for i in 0u64..q.keys.len() {
+                let ids = tok.encode_text("${i}")
+                if ids.len() > 0 { tokens.push(ids[0]) }
+                offsets.push(tokens.len().to_u32())
+            }
+        }
+        .Choice => {
+            if q.multiple {
+                let yes: Vec<u32> = []
+                for raw in ["yes", "Yes", "YES"] {
+                    if d1_single_id(tok, raw) is .Some(id) && !yes.contains(id) { yes.push(id) }
+                }
+                let no: Vec<u32> = []
+                for raw in ["no", "No", "NO"] {
+                    if d1_single_id(tok, raw) is .Some(id) && !no.contains(id) { no.push(id) }
+                }
+                for _k in q.keys {
+                    for id in yes { tokens.push(id) }
+                    offsets.push(tokens.len().to_u32())
+                    for id in no { tokens.push(id) }
+                    offsets.push(tokens.len().to_u32())
+                }
+            } else {
+                let al = d1_aliases(tok, q.keys)
+                for a in al {
+                    for id in a.group { tokens.push(id) }
+                    offsets.push(tokens.len().to_u32())
+                }
+            }
+        }
+        .Estimate => {
+            let (groups, _is_num, _codes) = d1_estimate_groups(tok, q)
+            for g in groups {
+                for id in g { tokens.push(id) }
+                offsets.push(tokens.len().to_u32())
+            }
+        }
+        .Box | .Boxes => {
+            let numbers = d1_edge_numbers_ok(tok)
+            let edge = d1_edge_groups(tok, numbers)
+            let blocks = if q.kind == D1Kind.Box { 1u32 } else { q.max_blocks }
+            let yes: Vec<u32> = []
+            for raw in ["yes", "Yes", "YES"] {
+                if d1_single_id(tok, raw) is .Some(id) && !yes.contains(id) { yes.push(id) }
+            }
+            let no: Vec<u32> = []
+            for raw in ["no", "No", "NO"] {
+                if d1_single_id(tok, raw) is .Some(id) && !no.contains(id) { no.push(id) }
+            }
+            for _b in 0u32..blocks {
+                for id in yes { tokens.push(id) }
+                offsets.push(tokens.len().to_u32())
+                for id in no { tokens.push(id) }
+                offsets.push(tokens.len().to_u32())
+                for _e in 0u32..4u32 {
+                    for g in edge {
+                        for id in g { tokens.push(id) }
+                        offsets.push(tokens.len().to_u32())
+                    }
+                }
+            }
+        }
+        .ReadText | .ReadNumber | .ReadDate => {}
+    }
+    D1GroupTable { tokens: tokens, offsets: offsets }
+}
+
+// ---------------------------------------------------------------------------
+// One-pass decision graph
+
+pub struct D1Graph {
+    pub config: Config
+    pub max_seq: u32
+    priv g: Gpu
+    priv w: Buf
+    priv layers: Vec<Lfm3Layer>
+    priv token_embd: TensorRef
+    priv output_norm: TensorRef
+    priv ops: OpsPipes
+    priv mm_pre: MatmulPrePipes
+    priv s: Shape
+    priv s_kv: Shape
+    priv conv_pipe: Pipe
+    priv gate_pipe: Pipe
+    priv attn_pipe: Pipe
+    priv logits_pipe: Pipe
+    priv conv_k: u32
+    priv sliding_window: u32
+    priv inv_full: Buf
+    priv inv_swa: Buf
+    priv x: Buf
+    priv xn: Buf
+    priv q: Buf
+    priv qn: Buf
+    priv qr: Buf
+    priv k: Buf
+    priv kn: Buf
+    priv v: Buf
+    priv att: Buf
+    priv gated: Buf
+    priv o: Buf
+    priv o2: Buf
+    priv gate_vec: Buf
+    priv bcx: Buf
+    priv y: Buf
+    priv ffn_gate: Buf
+    priv ffn_up: Buf
+    priv ffn_act: Buf
+    priv positions: Buf
+    priv scope: Buf
+    priv conv_state: Buf
+    priv conv_zero: Buf
+    priv io: Vec<u8>
+    /// Rows currently allocated for the per-pack scratch buffers (0 until the first forward;
+    /// grows to the largest pack seen, never beyond `max_seq`).
+    priv cap: u32
+}
+
+priv fn d1_inv_freq(buf: Buf, off: u64, base: f32, head_dim: u32, mut out: Vec<f32>) needs { GpuSys } fails { GpuError } {
+    let half = head_dim.to_u64() / 2
+    let rf: Vec<u8> = Vec.filled(half * 4, 0u8)
+    let scaled = off != 0
+    if scaled { buf.read(off, mut rf)? }
+    let ln_base = std.f64.ln(base.to_f64())
+    for i in 0u64..half {
+        let step = (2 * i).to_f64() / head_dim.to_f64()
+        let f = if scaled { std.f32.from_bits(std.bytes.load_u32_le(rf, i * 4)).to_f64() } else { 1.0 }
+        let val = if scaled && f > 1.0e20 { 0.0 } else { std.f64.exp(-step * ln_base) / f }
+        out.push(val.to_f32())
+    }
+}
+
+priv fn d1_f32_bytes(v: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in v { out.push_u32_le(x.to_bits()) }
+    out
+}
+
+pub fn D1Graph.open(g: Gpu, m: Lfm3Model, max_seq: u32) -> D1Graph needs { GpuSys } fails { GpuError } {
+    let c = m.config
+    if max_seq == 0 { fail GpuError { message: "d1 sequence capacity must be positive" } }
+    if c.head_dim > 128 { fail GpuError { message: "d1 attention needs head_dim at most 128, got ${c.head_dim}" } }
+    if m.weights.token_embd.n_in % 32 != 0 {
+        fail GpuError { message: "d1 selected logits need an embedding width multiple of 32, got ${m.weights.token_embd.n_in}" }
+    }
+    let s = Shape { rows: 1, heads: c.heads, kv_heads: c.kv_heads, head_dim: c.head_dim, chunk: PREFIX_CHUNK }
+    let ops = OpsPipes.open(g, s)?
+    let ops = ops.split_rope()
+    let mm_pre = MatmulPrePipes.open(g, s)?
+    let s_kv = Shape { rows: 1, heads: c.kv_heads, kv_heads: c.kv_heads, head_dim: c.head_dim, chunk: PREFIX_CHUNK }
+    let zero5 = [0u32, 0, 0, 0, 0]
+    let conv_pipe = g.pipeline("lfm3_conv", zero5)?
+    let gate_pipe = g.pipeline("lfm3_gate", zero5)?
+    let attn_pipe = g.pipeline("d1_attn", zero5)?
+    let logits_pipe = g.pipeline("d1_logits", zero5)?
+    let e = c.n_embd.to_u64()
+    let hd = c.heads.to_u64() * c.head_dim.to_u64()
+    let gd = c.kv_heads.to_u64() * c.head_dim.to_u64()
+    let f = c.n_ff.to_u64()
+    let nb = max_seq.to_u64()
+    let inv_full_v: Vec<f32> = []
+    let inv_swa_v: Vec<f32> = []
+    d1_inv_freq(m.buf, m.weights.rope_freqs.off, c.rope_base, c.head_dim, mut inv_full_v)?
+    d1_inv_freq(m.buf, 0, m.rope_base_swa, c.head_dim, mut inv_swa_v)?
+    let inv_full = g.buffer((c.head_dim / 2).to_u64() * 4)?
+    let inv_swa = g.buffer((c.head_dim / 2).to_u64() * 4)?
+    inv_full.write(0, d1_f32_bytes(inv_full_v))?
+    inv_swa.write(0, d1_f32_bytes(inv_swa_v))?
+    let n_conv: u64 = 0
+    for ly in m.layers { if ly.kind == LFM3_CONV { n_conv += 1 } }
+    if n_conv == 0 { fail GpuError { message: "invalid d1 model with no short-conv layers" } }
+    let state_bytes = e * (m.conv_k - 1).to_u64() * 4
+    let conv_state = g.buffer(n_conv * state_bytes)?
+    let conv_zero = g.buffer(state_bytes)?
+    conv_zero.write(0, Vec.filled(state_bytes, 0u8))?
+    let _ = (e, hd, gd, f, nb)
+    // Per-pack scratch starts as 8-byte placeholders and is sized on the first forward to
+    // the actual pack length (a 4096-token graph would otherwise reserve ~840 MB of scratch
+    // even for a 93-token request).
+    let gr = D1Graph {
+        config: c, max_seq: max_seq, g: g, w: m.buf, layers: m.layers.clone(),
+        token_embd: m.weights.token_embd, output_norm: m.weights.output_norm,
+        ops: ops, mm_pre: mm_pre, s: s, s_kv: s_kv,
+        conv_pipe: conv_pipe, gate_pipe: gate_pipe, attn_pipe: attn_pipe, logits_pipe: logits_pipe,
+        conv_k: m.conv_k, sliding_window: m.sliding_window,
+        inv_full: inv_full, inv_swa: inv_swa,
+        x: g.buffer(8)?, xn: g.buffer(8)?,
+        q: g.buffer(8)?, qn: g.buffer(8)?, qr: g.buffer(8)?,
+        k: g.buffer(8)?, kn: g.buffer(8)?, v: g.buffer(8)?,
+        att: g.buffer(8)?, gated: g.buffer(8)?,
+        o: g.buffer(8)?, o2: g.buffer(8)?,
+        gate_vec: g.buffer(8)?,
+        bcx: g.buffer(8)?, y: g.buffer(8)?,
+        ffn_gate: g.buffer(8)?, ffn_up: g.buffer(8)?, ffn_act: g.buffer(8)?,
+        positions: g.buffer(8)?, scope: g.buffer(8)?,
+        conv_state: conv_state, conv_zero: conv_zero, io: [],
+        cap: 0,
+    }
+    g.resident([gr.w, gr.inv_full, gr.inv_swa, gr.x, gr.xn, gr.q, gr.qn, gr.qr, gr.k, gr.kn, gr.v,
+        gr.att, gr.gated, gr.o, gr.o2, gr.gate_vec, gr.bcx, gr.y, gr.ffn_gate, gr.ffn_up, gr.ffn_act,
+        gr.positions, gr.scope, gr.conv_state, gr.conv_zero])?
+    gr
+}
+
+/// Grows the per-pack scratch buffers when a forward pass needs more rows than allocated.
+priv fn D1Graph.fit_scratch(mut gr: D1Graph, n: u32) needs { GpuSys } fails { GpuError } {
+    if n <= gr.cap { return }
+    let c = gr.config
+    let e = c.n_embd.to_u64()
+    let hd = c.heads.to_u64() * c.head_dim.to_u64()
+    let gd = c.kv_heads.to_u64() * c.head_dim.to_u64()
+    let f = c.n_ff.to_u64()
+    let nb = n.to_u64()
+    gr.x = gr.g.buffer(nb * e * 4)?
+    gr.xn = gr.g.buffer(nb * e * 4)?
+    gr.q = gr.g.buffer(nb * hd * 4)?
+    gr.qn = gr.g.buffer(nb * hd * 4)?
+    gr.qr = gr.g.buffer(nb * hd * 4)?
+    gr.k = gr.g.buffer(nb * gd * 4)?
+    gr.kn = gr.g.buffer(nb * gd * 4)?
+    gr.v = gr.g.buffer(nb * gd * 4)?
+    gr.att = gr.g.buffer(nb * hd * 4)?
+    gr.gated = gr.g.buffer(nb * hd * 4)?
+    gr.o = gr.g.buffer(nb * e * 4)?
+    gr.o2 = gr.g.buffer(nb * e * 4)?
+    gr.gate_vec = gr.g.buffer(nb * c.heads.to_u64() * 4)?
+    gr.bcx = gr.g.buffer(nb * 3 * e * 4)?
+    gr.y = gr.g.buffer(nb * e * 4)?
+    gr.ffn_gate = gr.g.buffer(nb * f * 4)?
+    gr.ffn_up = gr.g.buffer(nb * f * 4)?
+    gr.ffn_act = gr.g.buffer(nb * f * 4)?
+    gr.positions = gr.g.buffer(nb * 4)?
+    gr.scope = gr.g.buffer(nb * 4)?
+    gr.cap = n
+    gr.g.resident([gr.w, gr.inv_full, gr.inv_swa, gr.x, gr.xn, gr.q, gr.qn, gr.qr, gr.k, gr.kn, gr.v,
+        gr.att, gr.gated, gr.o, gr.o2, gr.gate_vec, gr.bcx, gr.y, gr.ffn_gate, gr.ffn_up, gr.ffn_act,
+        gr.positions, gr.scope, gr.conv_state, gr.conv_zero])?
+}
+
+priv fn D1Graph.mm(gr: D1Graph, e: Enc, t: TensorRef, xb: Buf, yb: Buf, n: u32) needs { GpuSys } fails { GpuError } {
+    let done: u32 = 0
+    while done < n {
+        let rem = n - done
+        let r = if rem > 512 { 512u32 } else { rem }
+        let xoff = done.to_u64() * t.n_in.to_u64() * 4
+        let yoff = done.to_u64() * t.n_out.to_u64() * 4
+        gr.mm_pre.enc(e, gr.w, t, At { buf: xb, off: xoff }, At { buf: yb, off: yoff }, r)?
+        done += r
+    }
+}
+
+
+priv fn d1_at(b: Buf, off: u64) -> At { At { buf: b, off: off } }
+
+/// Runs all 24 layers once over the packed token ids; the final normalized hidden states land
+/// in the graph's output buffer (`xn`).
+pub fn D1Graph.forward(mut gr: D1Graph, ids: [u32], scope: [u32]) needs { GpuSys } fails { GpuError } {
+    let c = gr.config
+    let n = ids.len().to_u32()
+    if n == 0 { fail GpuError { message: "empty d1 forward pass" } }
+    if n > gr.max_seq { fail GpuError { message: "d1 pack of $n tokens exceeds --ctx ${gr.max_seq}" } }
+    if scope.len() < ids.len() { fail GpuError { message: "d1 scope has fewer entries than tokens" } }
+    gr.fit_scratch(n)?
+    for id in ids { if id >= c.n_vocab { fail GpuError { message: "token $id is outside vocabulary ${c.n_vocab}" } } }
+    let e = c.n_embd.to_u64()
+    let state_bytes = e * (gr.conv_k - 1).to_u64() * 4
+    let n_conv: u64 = 0
+    for ly in gr.layers { if ly.kind == LFM3_CONV { n_conv += 1 } }
+    for ci in 0u64..n_conv {
+        gr.conv_state.copy_from(ci * state_bytes, gr.conv_zero, 0, state_bytes)?
+    }
+    let tok_buf = gr.g.buffer(ids.len() * 4)?
+    gr.io.clear()
+    for id in ids { gr.io.push_u32_le(id) }
+    tok_buf.write(0, gr.io)?
+    gr.io.clear()
+    for i in 0u64..ids.len() {
+        gr.io.push_u32_le(i.to_u32())
+    }
+    gr.positions.write(0, gr.io)?
+    gr.io.clear()
+    for s in scope[0..ids.len()] { gr.io.push_u32_le(s) }
+    gr.scope.write(0, gr.io)?
+    let enc = gr.g.begin()?
+    gr.ops.enc_embed(enc, gr.w, gr.token_embd, d1_at(tok_buf, 0), d1_at(gr.x, 0), n)?
+    enc.barrier()?
+    let scale = 1.0f32 / std.f32.sqrt(c.head_dim.to_f32())
+    let conv_i: u64 = 0
+    for li in 0u64..gr.layers.len() {
+        let ly = gr.layers[li]
+        gr.ops.enc_rms_norm(enc, d1_at(gr.x, 0), d1_at(gr.w, ly.attn_norm.off), d1_at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
+        enc.barrier()?
+        if ly.kind == LFM3_CONV {
+            gr.mm(enc, ly.conv_in, gr.xn, gr.bcx, n)?
+            enc.barrier()?
+            let state_off = conv_i * state_bytes
+            conv_i += 1
+            enc.pipe(gr.conv_pipe)?
+            enc.buf(0, gr.bcx, 0)?
+            enc.buf(1, gr.w, ly.conv_w.off)?
+            enc.buf(2, gr.conv_state, state_off)?
+            enc.buf(3, gr.y, 0)?
+            enc.params(4, [n, c.n_embd, gr.conv_k, gr.conv_k - 1])?
+            enc.dispatch([(c.n_embd + 255) / 256, 1u32, 1u32], [256u32, 1u32, 1u32])?
+            enc.barrier()?
+            gr.mm(enc, ly.conv_out, gr.y, gr.o, n)?
+            enc.barrier()?
+        } else {
+            gr.mm(enc, ly.attn_q, gr.xn, gr.q, n)?
+            gr.mm(enc, ly.attn_k, gr.xn, gr.k, n)?
+            gr.mm(enc, ly.attn_v, gr.xn, gr.v, n)?
+            gr.mm(enc, ly.attn_gate, gr.xn, gr.gate_vec, n)?
+            enc.barrier()?
+            gr.ops.enc_rms_norm(enc, d1_at(gr.q, 0), d1_at(gr.w, ly.attn_q_norm.off), d1_at(gr.qn, 0), n * c.heads, c.head_dim, c.norm_eps)?
+            gr.ops.enc_rms_norm(enc, d1_at(gr.k, 0), d1_at(gr.w, ly.attn_k_norm.off), d1_at(gr.kn, 0), n * c.kv_heads, c.head_dim, c.norm_eps)?
+            enc.barrier()?
+            let inv = if ly.kind == LFM3_FULL { gr.inv_full } else { gr.inv_swa }
+            gr.ops.enc_rope_q(enc, gr.s, d1_at(gr.qn, 0), d1_at(gr.qr, 0), d1_at(inv, 0), d1_at(gr.positions, 0), n)?
+            gr.ops.enc_rope_q(enc, gr.s_kv, d1_at(gr.kn, 0), d1_at(gr.kn, 0), d1_at(inv, 0), d1_at(gr.positions, 0), n)?
+            enc.barrier()?
+            let mode: u32 = if ly.kind == LFM3_FULL { 0u32 } else { 1u32 }
+            let window: u32 = if ly.kind == LFM3_SWA { gr.sliding_window } else { 0u32 }
+            enc.pipe(gr.attn_pipe)?
+            enc.buf(0, gr.qr, 0)?
+            enc.buf(1, gr.kn, 0)?
+            enc.buf(2, gr.v, 0)?
+            enc.buf(3, gr.scope, 0)?
+            enc.buf(4, gr.att, 0)?
+            enc.params(5, [n, c.heads, c.kv_heads, c.head_dim, mode, window, scale.to_bits(), 0u32])?
+            enc.dispatch([n * c.heads, 1u32, 1u32], [256u32, 1u32, 1u32])?
+            enc.barrier()?
+            enc.pipe(gr.gate_pipe)?
+            enc.buf(0, gr.att, 0)?
+            enc.buf(1, gr.gate_vec, 0)?
+            enc.buf(2, gr.gated, 0)?
+            enc.params(3, [n, c.heads, c.head_dim, 0u32])?
+            enc.dispatch([(n * c.heads * c.head_dim + 127) / 128, 1u32, 1u32], [128u32, 1u32, 1u32])?
+            enc.barrier()?
+            gr.mm(enc, ly.attn_output, gr.gated, gr.o, n)?
+            enc.barrier()?
+        }
+        gr.ops.enc_rms_norm(enc, d1_at(gr.o, 0), d1_at(gr.w, ly.post_attn_norm.off), d1_at(gr.o2, 0), n, c.n_embd, c.norm_eps)?
+        enc.barrier()?
+        gr.ops.enc_add(enc, d1_at(gr.x, 0), d1_at(gr.o2, 0), d1_at(gr.x, 0), n * c.n_embd)?
+        enc.barrier()?
+        gr.ops.enc_rms_norm(enc, d1_at(gr.x, 0), d1_at(gr.w, ly.ffn_norm.off), d1_at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
+        enc.barrier()?
+        gr.mm(enc, ly.ffn_gate, gr.xn, gr.ffn_gate, n)?
+        gr.mm(enc, ly.ffn_up, gr.xn, gr.ffn_up, n)?
+        enc.barrier()?
+        gr.ops.enc_swiglu(enc, d1_at(gr.ffn_gate, 0), d1_at(gr.ffn_up, 0), d1_at(gr.ffn_act, 0), n * c.n_ff)?
+        enc.barrier()?
+        gr.mm(enc, ly.ffn_down, gr.ffn_act, gr.o, n)?
+        enc.barrier()?
+        gr.ops.enc_rms_norm(enc, d1_at(gr.o, 0), d1_at(gr.w, ly.post_ffn_norm.off), d1_at(gr.o2, 0), n, c.n_embd, c.norm_eps)?
+        enc.barrier()?
+        gr.ops.enc_add(enc, d1_at(gr.x, 0), d1_at(gr.o2, 0), d1_at(gr.x, 0), n * c.n_embd)?
+        enc.barrier()?
+    }
+    gr.ops.enc_rms_norm(enc, d1_at(gr.x, 0), d1_at(gr.w, gr.output_norm.off), d1_at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
+    enc.barrier()?
+    enc.submit()?
+    let _span = enc.wait()?
+    tok_buf.release()
+}
+
+/// Gathers the final normalized hidden rows at absolute token positions `slots` into a new
+/// [slots.len(), n_embd] f32 buffer.
+pub fn D1Graph.gather_rows(gr: D1Graph, slots: [u32]) -> Buf needs { GpuSys } fails { GpuError } {
+    let row_bytes = gr.config.n_embd.to_u64() * 4
+    let dst = gr.g.buffer(slots.len() * row_bytes)?
+    for i in 0u64..slots.len() {
+        let pos = slots[i]
+        if pos >= gr.max_seq { fail GpuError { message: "d1 slot position $pos exceeds capacity" } }
+        dst.copy_from(i * row_bytes, gr.xn, pos.to_u64() * row_bytes, row_bytes)?
+    }
+    dst
+}
+
+priv fn d1_f32_bytes2(b: [u8]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0u64..(b.len() / 4) { out.push(std.f32.from_bits(std.bytes.load_u32_le(b, i * 4))) }
+    out
+}
+
+/// Top-k? No: exact selected-token logits. `pairs` holds interleaved (slot, token) u32 values;
+/// returns one f32 dot product per pair in the same order.
+pub fn D1Graph.selected_logits(gr: D1Graph, hidden: Buf, pairs: [u32]) -> Vec<f32> needs { GpuSys } fails { GpuError } {
+    let n_pairs = pairs.len() / 2
+    if n_pairs == 0 { return [] }
+    let pair_buf = gr.g.buffer(n_pairs * 8)?
+    let pbytes: Vec<u8> = []
+    for x in pairs { pbytes.push_u32_le(x) }
+    pair_buf.write(0, pbytes)?
+    let scores_buf = gr.g.buffer(n_pairs * 4)?
+    let enc = gr.g.begin()?
+    let batch_max: u64 = 8192
+    let base: u64 = 0
+    while base < n_pairs {
+        let take = if base + batch_max <= n_pairs { batch_max } else { n_pairs - base }
+        enc.pipe(gr.logits_pipe)?
+        enc.buf(0, hidden, 0)?
+        enc.buf(1, gr.w, gr.token_embd.off)?
+        enc.buf(2, pair_buf, 0)?
+        enc.buf(3, scores_buf, 0)?
+        enc.params(4, [gr.token_embd.n_in, gr.token_embd.row_bytes, take.to_u32(), gr.token_embd.ggml_type, base.to_u32()])?
+        enc.dispatch([take.to_u32(), 1u32, 1u32], [256u32, 1u32, 1u32])?
+        base += take
+    }
+    enc.submit()?
+    let _span = enc.wait()?
+    let bytes: Vec<u8> = Vec.filled(n_pairs * 4, 0u8)
+    scores_buf.read(0, mut bytes)?
+    let out = d1_f32_bytes2(bytes)
+    pair_buf.release()
+    scores_buf.release()
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Calibration and readout
+
+pub struct D1GroupRef {
+    pub pair_start: u32,
+    pub pair_count: u32,
+}
+
+pub struct D1PlanQ {
+    pub qi: u64,
+    pub slot_base: u32,
+    pub group_base: u32,
+    pub group_count: u32,
+    pub slots: Vec<u32>,
+    pub group_slot_local: Vec<u32>,
+}
+
+priv fn d1_table_lookup(d: D1Model, name: str) -> D1Table {
+    match d.tables.lookup(name) {
+        .Some(t) => t,
+        .None => D1Table { raw: [], cal: [] },
+    }
+}
+
+priv fn d1_through_table(t: D1Table, x: f64) -> f64 {
+    let n = t.raw.len()
+    if n == 0 { return x }
+    let r0 = t.raw[0].to_f64()
+    if x <= r0 { return t.cal[0].to_f64() }
+    let rl = t.raw[n - 1].to_f64()
+    if x >= rl { return t.cal[n - 1].to_f64() }
+    let i: u64 = n
+    for k in 0u64..n {
+        if t.raw[k].to_f64() >= x { i = k; break }
+    }
+    if i == 0 { return t.cal[0].to_f64() }
+    if i >= n { return t.cal[n - 1].to_f64() }
+    let a = t.raw[i - 1].to_f64()
+    let b = t.raw[i].to_f64()
+    let pa = t.cal[i - 1].to_f64()
+    let pb = t.cal[i].to_f64()
+    if b == a { return pa }
+    pa + (x - a) * (pb - pa) / (b - a)
+}
+
+priv fn d1_through(d: D1Model, name: str, x: f64) -> f64 {
+    d1_through_table(d1_table_lookup(d, name), x)
+}
+
+/// Reads the estimate table backwards: raw quantile level whose observed share is `share`.
+priv fn d1_level(d: D1Model, name: str, share: f64) -> f64 {
+    let t = d1_table_lookup(d, name)
+    let n = t.cal.len()
+    if n == 0 { return share }
+    let c0 = t.cal[0].to_f64()
+    if share <= c0 { return t.raw[0].to_f64() }
+    let cl = t.cal[n - 1].to_f64()
+    if share >= cl { return t.raw[n - 1].to_f64() }
+    let i: u64 = n
+    for k in 0u64..n {
+        if t.cal[k].to_f64() >= share { i = k; break }
+    }
+    if i == 0 { return t.raw[0].to_f64() }
+    if i >= n { return t.raw[n - 1].to_f64() }
+    let a = t.cal[i - 1].to_f64()
+    let b = t.cal[i].to_f64()
+    let pa = t.raw[i - 1].to_f64()
+    let pb = t.raw[i].to_f64()
+    if b == a { return pa }
+    pa + (share - a) * (pb - pa) / (b - a)
+}
+
+priv fn d1_softmax(vals: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let n = vals.len()
+    if n == 0 { return out }
+    let m = vals[0]
+    for i in 1u64..n { if vals[i] > m { m = vals[i] } }
+    let sum: f64 = 0.0
+    for v in vals {
+        let e = std.f64.exp(v - m)
+        out.push(e)
+        sum += e
+    }
+    for i in 0u64..n { out[i] = out[i] / sum }
+    out
+}
+
+priv fn d1_softmax2(a: f64, b: f64) -> f64 {
+    let m = if a > b { a } else { b }
+    let ea = std.f64.exp(a - m)
+    let eb = std.f64.exp(b - m)
+    ea / (ea + eb)
+}
+
+priv fn d1_max_scores(grefs: [D1GroupRef], scores: [f32], group_base: u32, group_count: u32) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for gi in 0u64..group_count.to_u64() {
+        let r = grefs[group_base.to_u64() + gi]
+        let start = r.pair_start.to_u64()
+        let cnt = r.pair_count.to_u64()
+        let best = if cnt == 0 { -1.0e30 } else { scores[start].to_f64() }
+        for k in 1u64..cnt {
+            let v = scores[start + k].to_f64()
+            if v > best { best = v }
+        }
+        out.push(best)
+    }
+    out
+}
+
+priv fn d1_prob_obj(keys: [str], probs: [f64]) -> str {
+    let s: str = "{"
+    for i in 0u64..keys.len() {
+        if i > 0 { s.push(", ") }
+        s.push(d1_jstr(keys[i]))
+        s.push(": ")
+        s.push(d1_jf(probs[i]))
+    }
+    s.push("}")
+    s
+}
+
+priv fn d1_str_obj(keys: [str], vals: [str]) -> str {
+    let s: str = "{"
+    for i in 0u64..keys.len() {
+        if i > 0 { s.push(", ") }
+        s.push(d1_jstr(keys[i]))
+        s.push(": ")
+        s.push(d1_jstr(vals[i]))
+    }
+    s.push("}")
+    s
+}
+
+priv fn d1_raw_list(xs: [str]) -> str {
+    let s: str = "["
+    for i in 0u64..xs.len() {
+        if i > 0 { s.push(", ") }
+        s.push(xs[i])
+    }
+    s.push("]")
+    s
+}
+
+priv fn d1_argmax(probs: [f64]) -> u64 {
+    let best: u64 = 0
+    for i in 1u64..probs.len() { if probs[i] > probs[best] { best = i } }
+    best
+}
+
+priv fn d1_median_index(probs: [f64], target: f64) -> u64 {
+    let acc: f64 = 0.0
+    for i in 0u64..probs.len() {
+        acc += probs[i]
+        if acc >= target { return i }
+    }
+    probs.len() - 1
+}
+
+/// Request-level readouts (the `/v1/systemone` fields): how a score distribution becomes its
+/// answer (`median` default, `mean`, or `argmax`), and the optional `abstain_below` share that
+/// picks an explicit "I don't know" choice option instead of the likeliest one.
+pub struct D1Params {
+    pub score_readout: str
+    pub abstain_below: f64
+    pub have_abstain: bool
+}
+
+priv fn d1_idk_key(s: str) -> str {
+    let t = s.trim()
+    let bb = std.bytes.of_str(t)
+    let b: Vec<u8> = []
+    let i: u64 = 0
+    while i < bb.len() {
+        if i + 2 < bb.len() && bb[i] == 226u8 && bb[i + 1] == 128u8 && bb[i + 2] == 153u8 {
+            b.push(39u8)
+            i += 3
+        } else {
+            let c = bb[i]
+            b.push(if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c })
+            i += 1
+        }
+    }
+    let r: str = std.text.from_utf8_slice(b.view_of()) catch { std.Malformed { .. } => t.clone() }
+    while r.ends_with(".") || r.ends_with("!") { r = r[0..r.len() - 1].clone() }
+    r
+}
+
+priv fn d1_is_idk(s: str) -> bool {
+    let k = d1_idk_key(s)
+    k == "i don't know" || k == "i do not know" || k == "i don't know the answer" || k == "i do not know the answer"
+}
+
+/// The option a choice answers: the likeliest, unless `abstain_below` is set and the best other
+/// option holds less than that share of the other options' mass, when the "I don't know" option
+/// (identified by its description, else its name) is picked instead.
+pub fn d1_choice_pick(q: D1Question, probs: [f64], params: D1Params) -> u64 {
+    let best = d1_argmax(probs)
+    if !params.have_abstain { return best }
+    let idk: i64 = -1
+    for i in 0u64..q.keys.len() {
+        if idk < 0 {
+            let text = if q.desc_none[i] || q.descs[i].is_empty() { q.keys[i].clone() } else { q.descs[i].clone() }
+            if d1_is_idk(text) { idk = i.to_i64() }
+        }
+    }
+    if idk < 0 { return best }
+    let total: f64 = 0.0
+    let max_other: f64 = 0.0
+    let have_other = false
+    for i in 0u64..probs.len() {
+        if i.to_i64() != idk {
+            total += probs[i]
+            if !have_other || probs[i] > max_other { max_other = probs[i] }
+            have_other = true
+        }
+    }
+    if !have_other || total <= 0.0 || max_other < params.abstain_below * total { return idk.to_u64() }
+    best
+}
+
+/// A score's answer level under `readout`: `mean` is the expected level (unrounded), `argmax`
+/// the likeliest level, anything else the median (first level reaching half the mass).
+pub fn d1_score_level(probs: [f64], readout: str) -> f64 {
+    if readout == "mean" {
+        let acc: f64 = 0.0
+        for i in 0u64..probs.len() { acc += i.to_f64() * probs[i] }
+        acc
+    } else if readout == "argmax" {
+        d1_argmax(probs).to_f64()
+    } else {
+        d1_median_index(probs, 0.5).to_f64()
+    }
+}
+
+priv fn d1_halton(i: u64, base: u32) -> f64 {
+    let x = i
+    let b = base.to_f64()
+    let mut_scale: f64 = 1.0
+    let u: f64 = 0.0
+    while x > 0 {
+        mut_scale /= b
+        u += (x % base.to_u64()).to_f64() * mut_scale
+        x = x / base.to_u64()
+    }
+    u
+}
+
+priv fn d1_lower_bound(cdf: [f64], u: f64) -> u64 {
+    for i in 0u64..cdf.len() {
+        if cdf[i] >= u { return i }
+    }
+    cdf.len() - 1
+}
+
+priv fn d1_ordered(a: f64, b: f64, step: f64) -> (f64, f64) {
+    if a < b { return (a, b) }
+    let half = step / 2.0
+    let mid = std.f64.clamp((a + b) / 2.0, half, 1.0 - half)
+    (mid - half, mid + half)
+}
+
+priv fn d1_iou(ax0: f64, ay0: f64, ax1: f64, ay1: f64, bx0: f64, by0: f64, bx1: f64, by1: f64) -> f64 {
+    let ix0 = if ax0 > bx0 { ax0 } else { bx0 }
+    let iy0 = if ay0 > by0 { ay0 } else { by0 }
+    let ix1 = if ax1 < bx1 { ax1 } else { bx1 }
+    let iy1 = if ay1 < by1 { ay1 } else { by1 }
+    let inter = if ix1 > ix0 && iy1 > iy0 { (ix1 - ix0) * (iy1 - iy0) } else { 0.0 }
+    let ua = (ax1 - ax0) * (ay1 - ay0)
+    let ub = (bx1 - bx0) * (by1 - by0)
+    let uni = ua + ub - inter
+    if uni <= 0.0 { 0.0 } else { inter / uni }
+}
+
+priv fn d1_cdf(probs: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let acc: f64 = 0.0
+    for p in probs { acc += p; out.push(acc) }
+    let tot = if acc > 0.0 { acc } else { 1.0 }
+    for i in 0u64..out.len() { out[i] = out[i] / tot }
+    out
+}
+
+// Which local slot in the question owns group `gi`.
+priv fn d1_group_slot_local(q: D1Question, gi: u32, edge_count: u32) -> u32 {
+    match q.kind {
+        .Choice => if q.multiple { gi / 2 } else { 0 },
+        .Box | .Boxes => {
+            let per_block = 2 + 4 * edge_count
+            let b = gi / per_block
+            let within = gi % per_block
+            if within < 2 { b * 5 } else {
+                let e = (within - 2) / edge_count
+                b * 5 + 1 + e
+            }
+        }
+        _ => 0,
+    }
+}
+
+priv fn d1_edge_step(numbers: bool) -> f64 {
+    if numbers { 0.001 } else { 1.0 / 127.0 }
+}
+
+priv fn d1_read_box_edges(edge_probs: Vec<f64>, values: [f64], numbers: bool) -> (f64, f64, f64, f64) {
+    let step = d1_edge_step(numbers)
+    let n = edge_probs.len() / 4
+    let mut_i: Vec<u64> = []
+    for e in 0u64..4u64 {
+        let p = edge_probs[e * n..(e + 1) * n]
+        mut_i.push(d1_median_index(p, 0.5))
+    }
+    let top = values[mut_i[0]]
+    let bottom = values[mut_i[1]]
+    let left = values[mut_i[2]]
+    let right = values[mut_i[3]]
+    let (t, b) = d1_ordered(top, bottom, step)
+    let (l, r) = d1_ordered(left, right, step)
+    (t, b, l, r)
+}
+
+priv fn d1_box_iou_share(edge_probs: Vec<f64>, values: [f64], numbers: bool, box_t: f64, box_b: f64, box_l: f64, box_r: f64) -> f64 {
+    let n = values.len()
+    let step = d1_edge_step(numbers)
+    let mut_cdfs: Vec<Vec<f64>> = []
+    for e in 0u64..4u64 {
+        let slice = edge_probs[e * n..(e + 1) * n]
+        mut_cdfs.push(d1_cdf(slice))
+    }
+    let bases = [2u32, 3u32, 5u32, 7u32]
+    let hits: u64 = 0
+    for i in 1u64..513u64 {
+        let mut_v: Vec<f64> = []
+        for k in 0u64..4u64 {
+            let u = d1_halton(i, bases[k])
+            let idx = d1_lower_bound(mut_cdfs[k].view_of(), u)
+            mut_v.push(values[if idx >= n { n - 1 } else { idx }])
+        }
+        let (t, b) = d1_ordered(mut_v[0], mut_v[1], step)
+        let (l, r) = d1_ordered(mut_v[2], mut_v[3], step)
+        let iou = d1_iou(t, b, l, r, box_t, box_b, box_l, box_r)
+        if iou >= 0.5 { hits += 1 }
+    }
+    hits.to_f64() / 512.0
+}
+
+priv fn d1_answer_code(q: D1Question, d: D1Model, gs: Vec<f64>, params: D1Params) -> str {
+    match q.kind {
+        .Noul => {
+            let t = if d.t_noul > 0.0f32 { d.t_noul.to_f64() } else { 1.0 }
+            let p = d1_softmax([gs[0] / t, gs[1] / t])
+            "{\"type\": \"noul\", \"noul\": ${d1_jf(p[0])}}"
+        }
+        .Choice => {
+            if q.multiple {
+                let keys: Vec<str> = []
+                let probs: Vec<f64> = []
+                let choices: Vec<str> = []
+                for i in 0u64..q.keys.len() {
+                    let py = d1_softmax2(gs[2 * i], gs[2 * i + 1])
+                    let p = d1_through(d, "multiple", py)
+                    keys.push(q.keys[i].clone())
+                    probs.push(p)
+                    if p >= 0.5 { choices.push(q.keys[i].clone()) }
+                }
+                return "{\"type\": \"choice\", \"choices\": ${d1_jstr_list(choices)}, \"probabilities\": ${d1_prob_obj(keys, probs)}}"
+            }
+            let t = if d.t_choice > 0.0f32 { d.t_choice.to_f64() } else { 1.0 }
+            let scaled: Vec<f64> = []
+            for x in gs { scaled.push(x / t) }
+            let p = d1_softmax(scaled)
+            let pick = d1_choice_pick(q, p, params)
+            "{\"type\": \"choice\", \"choice\": ${d1_jstr(q.keys[pick])}, \"confidence\": ${d1_jf(p[pick])}, \"probabilities\": ${d1_prob_obj(q.keys, p)}}"
+        }
+        .Score => {
+            let t = if d.t_score > 0.0f32 { d.t_score.to_f64() } else { 1.0 }
+            let scaled: Vec<f64> = []
+            for x in gs { scaled.push(x / t) }
+            let p = d1_softmax(scaled)
+            let level = d1_score_level(p, params.score_readout)
+            let keys: Vec<str> = []
+            let legend: Vec<str> = []
+            for i in 0u64..q.keys.len() {
+                keys.push("${i}")
+                legend.push(q.keys[i].clone())
+            }
+            let best = d1_argmax(p)
+            "{\"type\": \"score\", \"score\": ${d1_jf(level)}, \"confidence\": ${d1_jf(p[best])}, \"probabilities\": ${d1_prob_obj(keys, p)}, \"legend\": ${d1_str_obj(keys, legend)}}"
+        }
+        .Estimate => {
+            let n = d1_estimate_n(q)
+            let values = d1_grid_values(q.low, q.high, n)
+            let p = d1_softmax(gs)
+            let l10 = d1_level(d, "estimate", 0.1)
+            let l50 = d1_level(d, "estimate", 0.5)
+            let l90 = d1_level(d, "estimate", 0.9)
+            let i10 = d1_median_index(p, l10)
+            let i50 = d1_median_index(p, l50)
+            let i90 = d1_median_index(p, l90)
+            let unit = if q.have_unit { d1_jstr(q.unit) } else { "null" }
+            "{\"type\": \"number\", \"number\": ${d1_jf(values[i50])}, \"interval\": [${d1_jf(values[i10])}, ${d1_jf(values[i90])}], \"unit\": $unit}"
+        }
+        .ReadText | .ReadNumber | .ReadDate => "{}",
+        .Box | .Boxes => d1_answer_box_boxes(q, d, gs),
+    }
+}
+
+priv fn d1_jstr_list(xs: [str]) -> str {
+    let s: str = "["
+    for i in 0u64..xs.len() {
+        if i > 0 { s.push(", ") }
+        s.push(d1_jstr(xs[i]))
+    }
+    s.push("]")
+    s
+}
+
+priv fn d1_answer_box_boxes(q: D1Question, d: D1Model, gs: Vec<f64>) -> str {
+    // edge_count = (block_groups - 2) / 4 distinguishes number (1000) from code (128) tables.
+    let blocks = if q.kind == D1Kind.Box { 1u32 } else { q.max_blocks }
+    let block_groups = if blocks > 0 { gs.len() / blocks.to_u64() } else { 2 }
+    let edge_count = if block_groups >= 6 { (block_groups - 2) / 4 } else { 0 }
+    let numbers_flag = edge_count >= 1000
+    let values = d1_edge_values(numbers_flag)
+    if q.kind == D1Kind.Box {
+        let p_present = d1_softmax2(gs[0], gs[1])
+        let found = d1_through(d, "found:box", p_present)
+        if found < 0.5 {
+            return "{\"type\": \"box\", \"box\": null, \"found\": ${d1_jf(found)}, \"confidence\": 0.0}"
+        }
+        let edge_probs: Vec<f64> = []
+        for e in 0u64..4u64 {
+            let start = 2 + e * edge_count
+            let p = d1_softmax(gs[start..start + edge_count])
+            for x in p { edge_probs.push(x) }
+        }
+        let (t, b, l, r) = d1_read_box_edges(edge_probs.clone(), values, numbers_flag)
+        let share = d1_box_iou_share(edge_probs, values, numbers_flag, t, b, l, r)
+        let conf = d1_through(d, "box", share)
+        return "{\"type\": \"box\", \"box\": {\"top\": ${d1_jf(t)}, \"bottom\": ${d1_jf(b)}, \"left\": ${d1_jf(l)}, \"right\": ${d1_jf(r)}}, \"found\": ${d1_jf(found)}, \"confidence\": ${d1_jf(conf)}}"
+    }
+    let presence: Vec<f64> = []
+    let mut_boxes_xy: Vec<(f64, f64)> = []
+    let mut_box_json: Vec<str> = []
+    let below: f64 = 1.0
+    let added: u32 = 0
+    let stopped = false
+    let per_block = 2 + 4 * edge_count
+    for b in 0u32..blocks {
+        let base = b.to_u64() * per_block
+        let p_raw = d1_softmax2(gs[base], gs[base + 1])
+        let f = d1_through(d, "found:boxes", p_raw)
+        if f < below { below = f }
+        presence.push(below)
+        if stopped || below < 0.5 {
+            stopped = true
+            continue
+        }
+        let edge_probs: Vec<f64> = []
+        for e in 0u64..4u64 {
+            let start = base + 2 + e * edge_count
+            let p = d1_softmax(gs[start..start + edge_count])
+            for x in p { edge_probs.push(x) }
+        }
+        let (t, bo, l, r) = d1_read_box_edges(edge_probs.clone(), values, numbers_flag)
+        let share = d1_box_iou_share(edge_probs, values, numbers_flag, t, bo, l, r)
+        let conf = d1_through(d, "boxes", share)
+        mut_boxes_xy.push((l, t))
+        mut_box_json.push("{\"box\": {\"top\": ${d1_jf(t)}, \"bottom\": ${d1_jf(bo)}, \"left\": ${d1_jf(l)}, \"right\": ${d1_jf(r)}}, \"found\": ${d1_jf(below)}, \"confidence\": ${d1_jf(conf)}}")
+        added += 1
+    }
+    // stable sort by (left, top) using insertion sort indices.
+    let order: Vec<u64> = []
+    for i in 0u64..mut_box_json.len() { order.push(i) }
+    for i in 1u64..order.len() {
+        let key = order[i]
+        let mut_j = i
+        while mut_j > 0 {
+            let prev = order[mut_j - 1]
+            let a = mut_boxes_xy[prev]
+            let bxy = mut_boxes_xy[key]
+            if a.0 < bxy.0 || (a.0 == bxy.0 && a.1 <= bxy.1) { break }
+            order[mut_j] = prev
+            mut_j -= 1
+        }
+        order[mut_j] = key
+    }
+    let sorted: Vec<str> = []
+    for oi in order { sorted.push(mut_box_json[oi].clone()) }
+    let mut_pres: Vec<str> = []
+    for p in presence { mut_pres.push(d1_jf(p)) }
+    let at_least = added > 0 && added == blocks
+    "{\"type\": \"boxes\", \"boxes\": ${d1_raw_list(sorted)}, \"count\": $added, \"at_least\": ${if at_least { "true" } else { "false" }}, \"presence\": [${std.text.join(mut_pres, ", ")}]}"
+}
+
+// ---------------------------------------------------------------------------
+// Pointer reads (text / number / date)
+
+pub struct D1StatePos {
+    pub text: str
+    pub offsets: Vec<Option<(u64, u64)>>
+    pub valid: Vec<bool>
+    pub width: u64
+    pub paths: Vec<D1JsonPath>
+}
+
+priv fn d1_is_ws_byte(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 11u8 || c == 12u8
+}
+
+priv fn d1_all_ws(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if !d1_is_ws_byte(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn d1_build_state_positions(tok: Tokenizer, state: std.json.Value, have_state: bool,
+                                  full_text: str, full_ids: [u32]) -> D1StatePos {
+    let n = full_ids.len()
+    let offsets: Vec<Option<(u64, u64)>> = []
+    let valid: Vec<bool> = []
+    for _i in 0u64..n {
+        offsets.push(.None)
+        valid.push(false)
+    }
+    let state_present = have_state && !state.is_null()
+    if !state_present {
+        if n > 0 { valid[0] = true }
+        return D1StatePos { text: "", offsets: offsets, valid: valid, width: 1, paths: [] }
+    }
+    let state_block = d1_state_block(state, true)
+    let state_text = d1_state_text(state, true)
+    let (escaped, boundaries) = d1_plain_offsets(tok, state_block)
+    let head = d1_token_str(tok, tok.bos)
+    head.push("<|im_start|>user\n")
+    let start = head.len()
+    let stop = if escaped.len() >= 2 { start + escaped.len() - 2 } else { start }
+    // Token byte offsets in full_text follow from the token byte lengths.
+    let a: u64 = 0
+    for i in 0u64..n {
+        let b = a + tok.token_bytes(full_ids[i]).len()
+        if i > 0 && a < stop && b > start {
+            let lo = if a > start { a } else { start }
+            let hi = if b < stop { b } else { stop }
+            if lo < hi && lo - start < boundaries.len() && hi - start < boundaries.len() {
+                let before_ws = d1_all_ws(full_text[a..lo].clone())
+                let after_ws = d1_all_ws(full_text[hi..b].clone())
+                if before_ws && after_ws {
+                    let left = boundaries[lo - start].to_u64()
+                    let right = boundaries[hi - start].to_u64()
+                    if left < right && right <= state_text.len() && !d1_all_ws(state_text[left..right].clone()) {
+                        offsets[i] = .Some((left, right))
+                        valid[i] = true
+                    }
+                }
+            }
+        }
+        a = b
+    }
+    if n > 0 { valid[0] = true }
+    let last: u64 = 0
+    for i in 0u64..n { if valid[i] { last = i } }
+    let width = last + 1u64
+    let paths: Vec<D1JsonPath> = match state {
+        .Str { .. } => [],
+        _ => d1_json_paths(state_text),
+    }
+    D1StatePos { text: state_text, offsets: offsets, valid: valid, width: width, paths: paths }
+}
+
+priv fn d1_read_row_f32(gr: D1Graph, row: u32, n_embd: u64) -> Vec<f32> needs { GpuSys } fails { GpuError } {
+    let raw: Vec<u8> = Vec.filled(n_embd * 4, 0u8)
+    gr.xn.read(row.to_u64() * n_embd * 4, mut raw)?
+    let out: Vec<f32> = []
+    for i in 0u64..n_embd { out.push(std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4))) }
+    out
+}
+
+priv fn d1_log_softmax(scores: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let n = scores.len()
+    if n == 0 { return out }
+    let neg = -1.0e300
+    let m = neg
+    for x in scores { if x > m { m = x } }
+    if m <= neg * 0.5 { for _i in 0u64..n { out.push(neg) }; return out }
+    let sum: f64 = 0.0
+    for x in scores { if x > neg * 0.5 { sum += std.f64.exp(x - m) } }
+    let lse = m + std.f64.ln(sum)
+    for x in scores {
+        if x > neg * 0.5 { out.push(x - lse) } else { out.push(neg) }
+    }
+    out
+}
+
+priv fn d1_pointer_logprobs(gr: D1Graph, sp: D1StatePos, start_row: u32, end_row: u32) -> (Vec<f64>, Vec<f64>) needs { GpuSys } fails { GpuError } {
+    let n_embd = gr.config.n_embd.to_u64()
+    let qs = d1_read_row_f32(gr, start_row, n_embd)?
+    let qe = d1_read_row_f32(gr, end_row, n_embd)?
+    let width = sp.width
+    let neg = -1.0e300
+    let s_start: Vec<f64> = Vec.filled(width, neg)
+    let s_end: Vec<f64> = Vec.filled(width, neg)
+    let raw: Vec<u8> = Vec.filled(n_embd * 4, 0u8)
+    let scale = 1.0 / std.f64.sqrt(n_embd.to_f64())
+    for key in 0u64..width {
+        if !sp.valid[key] { continue }
+        gr.xn.read(key * n_embd * 4, mut raw)?
+        let ds: f64 = 0.0
+        let de: f64 = 0.0
+        for c in 0u64..n_embd {
+            let hv = std.f32.from_bits(std.bytes.load_u32_le(raw, c * 4)).to_f64()
+            ds += qs[c].to_f64() * hv
+            de += qe[c].to_f64() * hv
+        }
+        s_start[key] = ds * scale
+        s_end[key] = de * scale
+    }
+    let lp_s = d1_log_softmax(s_start)
+    let lp_e = d1_log_softmax(s_end)
+    (lp_s, lp_e)
+}
+
+priv fn d1_opt_json_str(o: Option<str>) -> str {
+    match o {
+        .Some(s) => d1_jstr(s),
+        .None => "null",
+    }
+}
+
+priv fn d1_span_json(sp: Option<(u64, u64)>) -> str {
+    match sp {
+        .Some(p) => "[${p.0}, ${p.1}]",
+        .None => "null",
+    }
+}
+
+pub fn d1_answer_read(gr: D1Graph, d: D1Model, q: D1Question, sp: D1StatePos,
+                       start_row: u32, end_row: u32) -> str needs { GpuSys } fails { GpuError } {
+    let (lp_s, lp_e) = d1_pointer_logprobs(gr, sp, start_row, end_row)?
+    let tn = d1_qtype_name(q.kind)
+    let raw_found = -std.f64.expm1(lp_s[0])
+    let max_tokens: u64 = if q.kind == D1Kind.ReadText { 512u64 } else { 32u64 }
+    let width = sp.width
+    let neg = -1.0e300
+    let first: u64 = 0
+    let last: u64 = 0
+    if width > 1 {
+        let cap = if max_tokens < width - 1 { max_tokens } else { width - 1 }
+        let best = neg
+        let best_f: u64 = 0
+        let best_l: u64 = 0
+        for f in 1u64..width {
+            if lp_s[f] <= neg * 0.5 { continue }
+            let lim = if f + cap - 1 < width - 1 { f + cap - 1 } else { width - 1 }
+            let be = neg
+            let bl: u64 = f
+            for l in f..=lim {
+                if lp_e[l] > be { be = lp_e[l]; bl = l }
+            }
+            if be > neg * 0.5 && lp_s[f] + be > best {
+                best = lp_s[f] + be
+                best_f = f
+                best_l = bl
+            }
+        }
+        if raw_found >= 0.5 && best > neg * 0.5 {
+            first = best_f
+            last = best_l
+        }
+    }
+    let found = d1_through(d, "found:$tn", raw_found)
+    let present = found >= 0.5
+    let mut_text: Option<str> = .None
+    let mut_span: Option<(u64, u64)> = .None
+    let mut_path: Option<str> = .None
+    if present && !(first == 0 && last == 0) && first <= last && last < sp.offsets.len() {
+        if sp.offsets[first] is .Some(pa) && sp.offsets[last] is .Some(pb) {
+            let a0 = pa.0
+            let b0 = pb.1
+            let s = a0
+            let e = b0
+            while s < e && d1_is_ws_byte(sp.text.byte(s)) { s += 1 }
+            while e > s && d1_is_ws_byte(sp.text.byte(e - 1)) { e -= 1 }
+            let held: Vec<D1JsonPath> = []
+            for p in sp.paths {
+                if p.start < e && s < p.end { held.push(D1JsonPath { start: p.start, end: p.end, path: p.path.clone() }) }
+            }
+            let lo = s
+            let hi = e
+            if held.len() == 1 {
+                lo = if s > held[0].start { s } else { held[0].start }
+                hi = if e < held[0].end { e } else { held[0].end }
+                mut_path = .Some(held[0].path.clone())
+                let raw_slice = sp.text[lo..hi].clone()
+                mut_text = .Some(p_json_unescape(raw_slice))
+            } else if lo < hi {
+                mut_text = .Some(sp.text[lo..hi].clone())
+            }
+            if lo < hi { mut_span = .Some((lo, hi)) }
+        }
+    }
+    let span_part = d1_span_json(mut_span)
+    let path_part = if present && mut_path is .Some(_) { ", \"path\": ${d1_opt_json_str(mut_path)}" } else { "" }
+    match q.kind {
+        .ReadText => "{\"type\": \"text\", \"text\": ${d1_opt_json_str(mut_text)}, \"span\": $span_part, \"found\": ${d1_jf(found)}$path_part}"
+        .ReadNumber => {
+            let text_opt = mut_text.clone()
+            let unit_out: Option<str> = if q.have_unit && !q.unit.is_empty() { .Some(q.unit.clone()) }
+                else {
+                    match text_opt {
+                        .Some(t) => d1_written_unit(t),
+                        .None => .None,
+                    }
+                }
+            let num_str: str = match text_opt {
+                .Some(t) => match d1_parse_number(t, sp.text, q.have_unit, q.unit) {
+                    .Some(v) => d1_g(v),
+                    .None => "null",
+                },
+                .None => "null",
+            }
+            "{\"type\": \"number\", \"number\": $num_str, \"span\": $span_part, \"found\": ${d1_jf(found)}, \"text\": ${d1_opt_json_str(mut_text)}, \"unit\": ${d1_opt_json_str(unit_out)}$path_part}"
+        }
+        .ReadDate => {
+            let date_str: str = match mut_text.clone() {
+                .Some(t) => match d1_parse_date(t, sp.text) {
+                    .Some(v) => d1_jstr(v),
+                    .None => "null",
+                },
+                .None => "null",
+            }
+            "{\"type\": \"date\", \"date\": $date_str, \"span\": $span_part, \"found\": ${d1_jf(found)}, \"text\": ${d1_opt_json_str(mut_text)}$path_part}"
+        }
+        _ => "{}",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Top-level answer loop
+
+pub struct D1Result {
+    pub answers: Vec<str>,
+    pub input_tokens: u64,
+}
+
+pub fn d1_answer_with(mut gr: D1Graph, d: D1Model, tok: Tokenizer, state: std.json.Value, have_state: bool,
+                      qs: Vec<D1Question>, set_size: u64, max_positions: u64, params: D1Params) -> D1Result needs { GpuSys } fails { GpuError } {
+    let answers: Vec<str> = Vec.filled(qs.len(), "")
+    let total_tokens: u64 = 0
+    let todo: u64 = 0
+    while todo < qs.len() {
+        let end: u64 = todo + 1
+        let mut_pos_sum = d1_slots_count(tok, qs[todo]).to_u64()
+        while end < qs.len() {
+            let sc = d1_slots_count(tok, qs[end]).to_u64()
+            if end - todo + 1 > set_size || mut_pos_sum + sc > max_positions { break }
+            mut_pos_sum += sc
+            end += 1
+        }
+        let state_present = have_state && !state.is_null()
+        let prefix: str = d1_token_str(tok, tok.bos)
+        prefix.push("<|im_start|>user\n")
+        if state_present {
+            prefix.push(d1_plain(tok, d1_state_block(state, have_state)))
+            prefix.push("\n")
+            prefix.push("QUESTION:\n")
+        }
+        let header: str = if state_present { "QUESTION:\n" } else { "" }
+        let ids: Vec<u32> = []
+        let scope: Vec<u32> = []
+        let slot_positions: Vec<u32> = []
+        let pairs: Vec<u32> = []
+        let grefs: Vec<D1GroupRef> = []
+        let plans: Vec<D1PlanQ> = []
+        let full_text0: str = ""
+        let ids0: Vec<u32> = []
+        for qi in todo..end {
+            let k = qi - todo
+            let q = qs[qi]
+            let suf = d1_suffix_layout(tok, q)
+            let mut_qend: u64 = 0
+            if k == 0 {
+                let combined = prefix.clone()
+                combined.push(suf.text)
+                full_text0 = combined.clone()
+                let full = tok.encode(combined, false)
+                ids0 = full.clone()
+                let suf_ids = tok.encode(suf.text, false)
+                let n_full = full.len()
+                let state_len = if n_full >= suf_ids.len() { n_full - suf_ids.len() } else { 0 }
+                for id in full { ids.push(id) }
+                for i in 0u64..n_full {
+                    if i < state_len { scope.push(0u32) } else { scope.push(1u32) }
+                }
+                mut_qend = n_full - 1
+            } else {
+                let htext = header.clone()
+                htext.push(suf.text)
+                let own = tok.encode(htext, false)
+                for id in own { ids.push(id); scope.push((k + 1).to_u32()) }
+                mut_qend = ids.len() - 1
+            }
+            let slots_abs: Vec<u32> = []
+            for off in suf.offsets {
+                let pos = mut_qend.to_i64() + off
+                slots_abs.push(pos.to_u32())
+            }
+            let slot_base = slot_positions.len().to_u32()
+            for pos in slots_abs { slot_positions.push(pos) }
+            let gt = d1_question_groups(tok, q)
+            let gcount = gt.offsets.len() - 1
+            let edge_count: u32 = if q.kind == D1Kind.Box || q.kind == D1Kind.Boxes {
+                if d1_edge_numbers_ok(tok) { 1000u32 } else { 128u32 }
+            } else { 0u32 }
+            let group_base = grefs.len().to_u32()
+            for gi in 0u64..gcount {
+                let local = d1_group_slot_local(q, gi.to_u32(), edge_count)
+                let gslot = slot_base + local
+                let tstart = gt.offsets[gi]
+                let tend = gt.offsets[gi + 1]
+                let pstart = pairs.len() / 2
+                for ti in tstart..tend {
+                    pairs.push(gslot)
+                    pairs.push(gt.tokens[ti])
+                }
+                grefs.push(D1GroupRef { pair_start: pstart.to_u32(), pair_count: tend - tstart })
+            }
+            plans.push(D1PlanQ {
+                qi: qi, slot_base: slot_base, group_base: group_base, group_count: gcount.to_u32(),
+                slots: slots_abs, group_slot_local: [],
+            })
+        }
+        let n_ids = ids.len()
+        if n_ids == 0 { fail GpuError { message: "d1 prompt has no tokens" } }
+        gr.forward(ids, scope)?
+        let scores: Vec<f32> = if pairs.len() > 0 {
+            let hid = gr.gather_rows(slot_positions)?
+            let sc = gr.selected_logits(hid, pairs)?
+            hid.release()
+            sc
+        } else { [] }
+        let any_read = false
+        for plan in plans {
+            let kk = qs[plan.qi].kind
+            if kk == D1Kind.ReadText || kk == D1Kind.ReadNumber || kk == D1Kind.ReadDate { any_read = true }
+        }
+        let sp = if any_read { d1_build_state_positions(tok, state, have_state, full_text0, ids0) }
+            else { D1StatePos { text: "", offsets: [], valid: [], width: 1, paths: [] } }
+        for plan in plans {
+            let q = qs[plan.qi]
+            if q.kind == D1Kind.ReadText || q.kind == D1Kind.ReadNumber || q.kind == D1Kind.ReadDate {
+                if plan.slots.len() < 2 { fail GpuError { message: "a read question needs two answer slots" } }
+                answers[plan.qi] = d1_answer_read(gr, d, q, sp, plan.slots[0], plan.slots[1])?
+            } else {
+                let gs = d1_max_scores(grefs, scores, plan.group_base, plan.group_count)
+                answers[plan.qi] = d1_answer_code(q, d, gs, params)
+            }
+        }
+        total_tokens += n_ids
+        todo = end
+    }
+    D1Result { answers: answers, input_tokens: total_tokens }
+}
+
+pub fn d1_answers_json(qs: Vec<D1Question>, res: D1Result) -> str {
+    let s: str = "{\"answers\": {"
+    for i in 0u64..qs.len() {
+        if i > 0 { s.push(", ") }
+        s.push(d1_jstr(qs[i].name))
+        s.push(": ")
+        s.push(res.answers[i])
+    }
+    s.push("}, \"usage\": {\"input_tokens\": ${res.input_tokens}, \"output_tokens\": 0}}")
+    s
+}
+
+priv fn d1_read_file(file: str) -> str needs { std.sys.Fs } fails { GpuError } {
+    try { std.sys.Fs.read_text(file)? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "cannot read $file" },
+        std.Malformed { .. } => fail GpuError { message: "$file is not UTF-8" },
+    }
+}
+
+/// CLI: `bcpp d1 MODEL --request FILE [--ctx N] [--set-size N] [--max-positions N]`.
+pub fn d1_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails { GpuError } {
+    let usage = "usage: blood_cpp d1 MODEL --request FILE [--state TEXT | --state-file FILE] [--ctx N] [--set-size N] [--max-positions N]\n  Runs d1-2B decision inference in one packed forward pass per set and prints typed calibrated JSON answers."
+    if args.len() < 2 { fail GpuError { message: usage } }
+    let model_path = args[1].clone()
+    let req_file: str = ""
+    let have_req = false
+    let state_arg: str = ""
+    let have_state_arg = false
+    let state_file: str = ""
+    let have_state_file = false
+    let ctx: u32 = 4096
+    let set_size: u64 = 16
+    let max_positions: u64 = 256
+    let i: u64 = 2
+    while i < args.len() {
+        let f = args[i].clone()
+        if i + 1 < args.len() {
+            let v = args[i + 1].clone()
+            if f == "--request" { req_file = v; have_req = true }
+            else if f == "--state" { state_arg = v; have_state_arg = true }
+            else if f == "--state-file" { state_file = v; have_state_file = true }
+            else if f == "--ctx" {
+                ctx = std.num.parse_u32(v) catch { _ => fail GpuError { message: "--ctx wants a number, got $v" } }
+            } else if f == "--set-size" {
+                set_size = std.num.parse_u64(v) catch { _ => fail GpuError { message: "--set-size wants a whole number, got $v" } }
+            } else if f == "--max-positions" {
+                max_positions = std.num.parse_u64(v) catch { _ => fail GpuError { message: "--max-positions wants a whole number, got $v" } }
+            } else { fail GpuError { message: usage } }
+            i += 1
+        } else { fail GpuError { message: usage } }
+        i += 1
+    }
+    if set_size == 0 || max_positions == 0 { fail GpuError { message: "set size and max positions must be positive" } }
+    if !have_req { fail GpuError { message: usage } }
+    let state: std.json.Value = std.json.Value.Null
+    let have_state = false
+    let qs_v: std.json.Value = std.json.Value.Null
+    let text = d1_read_file(req_file)?
+    let v = try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => fail GpuError { message: "request $req_file is not valid JSON" },
+    }
+    if !v.is_object() { fail GpuError { message: "request must be a JSON object" } }
+    if v.get_view("state") is .Some(sv) {
+        state = sv.to_owned()
+        have_state = true
+    }
+    let .Some(qv) = v.get_view("questions") else { fail GpuError { message: "request needs \"questions\"" } }
+    qs_v = qv.to_owned()
+    if have_state_arg || have_state_file {
+        if have_state_file { state_arg = d1_read_file(state_file)? }
+        state = std.json.Value.Str { value: state_arg }
+        have_state = true
+    }
+    let questions = d1_parse_questions(qs_v)?
+    if questions.len() == 0 { fail GpuError { message: "request has no questions" } }
+    for qi in 0u64..questions.len() {
+        let q = questions[qi]
+        if q.kind == D1Kind.Box || q.kind == D1Kind.Boxes {
+            fail GpuError { message: "question ${q.name} is a box question, which needs an image; this CLI takes no image input" }
+        }
+    }
+    let params = D1Params { score_readout: "median", abstain_below: 0.0, have_abstain: false }
+    if v.get_view("score_readout") is .Some(srv) {
+        if !srv.is_null() {
+            let .Some(srs) = srv.as_str() else { fail GpuError { message: "\"score_readout\" must be one of: mean, median, argmax" } }
+            if srs != "mean" && srs != "median" && srs != "argmax" {
+                fail GpuError { message: "\"score_readout\" must be one of: mean, median, argmax" }
+            }
+            params.score_readout = srs
+        }
+    }
+    if v.get_view("abstain_below") is .Some(abv) {
+        if !abv.is_null() {
+            let .Some(x) = abv.as_f64() else { fail GpuError { message: "\"abstain_below\" must be a share in (0, 1]" } }
+            if !(x > 0.0 && x <= 1.0) { fail GpuError { message: "\"abstain_below\" must be a share in (0, 1]" } }
+            params.abstain_below = x
+            params.have_abstain = true
+        }
+    }
+    if v.get_view("set_size") is .Some(ssv) {
+        if !ssv.is_null() {
+            let .Some(su) = ssv.as_u64() else { fail GpuError { message: "\"set_size\" must be a whole number from 1" } }
+            if su < 1 { fail GpuError { message: "\"set_size\" must be a whole number from 1" } }
+            set_size = su
+        }
+    }
+    let g = Gpu.open()?
+    let d = D1Model.open(g, model_path)?
+    let tok = Tokenizer.from_head(d.m.head)?
+    tok.check_model(d.m.config.n_vocab)?
+    let gr = D1Graph.open(g, d.m, ctx)?
+    let res = d1_answer_with(mut gr, d, tok, state, have_state, questions, set_size, max_positions, params)?
+    let out = d1_answers_json(questions, res)
+    try { std.sys.Stdio.write_out(std.bytes.of_str("$out\n"))? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "cannot write to stdout" },
+    }
+}

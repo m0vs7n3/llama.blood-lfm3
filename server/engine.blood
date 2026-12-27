@@ -1,0 +1,386 @@
+/// The scheduler: up to 16 requests share one prefilled prefix and decode together.
+/// `Engine.pull` drives it. Nothing here runs on another thread.
+namespace llama_blood_server
+
+/// Longest private rest of a prompt. It is read one token per step, so a longer one is slower than a turn of its own.
+pub const REST_MAX: u64 = 256
+/// How long an idle engine waits for more requests to batch with the first.
+pub const COALESCE_NS: u64 = 5_000_000
+/// After the oldest request that cannot join has waited this long, no other request may join either.
+pub const PATIENCE_NS: u64 = 2_000_000_000
+/// Requests held at once, running and waiting.
+pub const MAX_LIVE: u64 = 256
+/// Bytes per write to the client. The connection's queue holds 256 KiB.
+priv const WRITE_MAX: u64 = 32_768
+
+@derive(Copy, Eq)
+pub enum Phase { Waiting, Running, Done }
+
+/// One request from admission to its last byte.
+pub struct Gen {
+    pub id: u64
+    pub phase: Phase
+    pub prompt: Vec<u32>
+    /// Most tokens to make.
+    pub limit: u32
+    pub arrived: u64
+    /// Row of the decode step while running.
+    pub slot: u64
+    /// Private tokens in the tail cache.
+    pub fed: u32
+    /// The token made last.
+    pub last: u32
+    pub sampler: Option<bcpp.Sampler>
+    pub dec: bcpp.Utf8Decoder
+    pub filter: Filter
+    pub reply: Reply
+    /// Bytes of `reply.out` already sent.
+    pub sent: u64
+    /// The engine step this stream was last served after. 0 before the first pull.
+    pub seen: u64
+}
+
+pub struct Engine {
+    pub host: Host
+    pub gens: Vec<Gen>
+    /// Tokens the running group shares. The graph holds the first `gr.prefix_len` of them.
+    pub shared: Vec<u32>
+    pub gr: bcpp.Graph
+    /// Request id per row, 0 when free.
+    pub slots: Vec<u64>
+    pub tail: u32
+    /// Steps so far, from 1.
+    pub steps: u64
+    /// Start time, which keeps reply ids unique across restarts.
+    pub boot: u64
+    /// The prompt cache on the SSD, off unless `--kv-cache-dir` is given.
+    pub kv: KvStore
+    /// Keys of the full blocks of `shared`.
+    pub kv_keys: Vec<[u8; 32]>
+    /// Blocks of `shared` before this one are on disk, or will not be saved.
+    pub kv_saved: u64
+    /// The cache was asked for this group's blocks already.
+    pub kv_probed: bool
+}
+
+/// What a decode step feeds one row.
+priv struct Feed { tok: Vec<u32>, pos: Vec<u32>, tail: Vec<u32> }
+
+pub fn common_prefix(a: [u32], b: [u32]) -> u64 {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0u64..n { if a[i] != b[i] { return i } }
+    n
+}
+
+/// The requests that start together, as indexes into `prompts`, and the length of the prefix they
+/// share. The first always starts. Another starts with it when every rest stays within `rest_max`.
+/// The shared part is always shorter than the shortest prompt, so each request keeps at least one
+/// private token, even when all prompts are the same.
+pub fn plan_group(prompts: [Vec<u32>], slots: u64, rest_max: u64) -> (Vec<u64>, u64) {
+    let picked: Vec<u64> = [0u64]
+    let share = prompts[0].len() - 1
+    let longest = prompts[0].len()
+    for i in 1u64..prompts.len() {
+        if picked.len() >= slots { break }
+        let n = prompts[i].len()
+        let s = std.num.min(std.num.min(share, n - 1), common_prefix(prompts[0], prompts[i]))
+        let l = std.num.max(longest, n)
+        if l - s > rest_max { continue }
+        share = s
+        longest = l
+        picked.push(i)
+    }
+    (picked, share)
+}
+
+/// True when `prompt` can join a group that already runs on `shared`.
+pub fn can_join(prompt: [u32], shared: [u32], rest_max: u64) -> bool {
+    prompt.len() > shared.len() && prompt.len() - shared.len() <= rest_max && common_prefix(prompt, shared) == shared.len()
+}
+
+pub fn Engine.find(en: Engine, id: u64) -> Option<u64> {
+    for i in 0u64..en.gens.len() { if en.gens[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn Engine.count(en: Engine, p: Phase) -> u64 {
+    let n: u64 = 0
+    for g in en.gens { if g.phase == p { n += 1 } }
+    n
+}
+
+pub fn Engine.busy(en: Engine) -> bool { en.count(Phase.Running) + en.count(Phase.Waiting) > 0 }
+
+/// Queues a request under the unique `id`.
+pub fn Engine.add(mut en: Engine, id: u64, api: Api, move a: Ask, created: i64) fails { Refused } {
+    if en.gens.len() >= MAX_LIVE { fail Refused { status: 503, message: "the server already has $MAX_LIVE requests" } }
+    let sampler: Option<bcpp.Sampler> = .None
+    if !a.sp.is_plain_greedy() {
+        let s = bcpp.Sampler.new(a.sp)
+        for t in a.prompt { s.accept(t) }
+        sampler = .Some(move s)
+    }
+    let reply = Reply.new(api, a.stream, a.usage, "${en.boot}_$id", en.host.model, created, a.prompt.len())
+    reply.begin()
+    en.gens.push(Gen {
+        id: id, phase: Phase.Waiting,
+        limit: if a.max_tokens == 0 { std.u32.MAX } else { a.max_tokens },
+        prompt: a.prompt.clone(),
+        arrived: std.perf.now_ns(), slot: 0, fed: 0, last: 0, sampler: move sampler, dec: bcpp.Utf8Decoder.new(),
+        filter: Filter.new(a.stops.clone(), a.tools, a.names.clone()), reply: move reply, sent: 0, seen: 0,
+    })
+}
+
+/// Forgets a request, whatever it was doing. Its row is free for the next step.
+pub fn Engine.drop(mut en: Engine, id: u64) {
+    for s in 0u64..en.slots.len() { if en.slots[s] == id { en.slots[s] = 0 } }
+    if en.find(id) is .Some(i) { let _ = try en.gens.remove(i) }
+}
+
+/// Serves the stream of request `id`: sends what is ready, and runs a step when this stream has
+/// already been served since the last one. The server calls this once per open stream and turn, so
+/// a turn has one step, and a stream that is blocked on a slow client does not hold up the others.
+pub fn Engine.pull(mut en: Engine, id: u64, mut out: std.bytes.Bytes) -> http.PullStep needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } {
+    let .Some(i) = en.find(id) else { return http.PullStep.Abort }
+    if en.gens[i].phase != Phase.Done && en.gens[i].sent == 0 && en.gens[i].seen == en.steps { en.step() }
+    en.gens[i].seen = en.steps
+    let from = en.gens[i].sent
+    let all = en.gens[i].reply.out.len()
+    let to = std.num.min(all, from + WRITE_MAX)
+    out.push_bytes(en.gens[i].reply.out.view_range(from, to))
+    en.gens[i].sent = to
+    if to < all { return http.PullStep.More }
+    if en.gens[i].phase == Phase.Done {
+        en.drop(id)
+        return http.PullStep.Done
+    }
+    en.gens[i].reply.out.clear()
+    en.gens[i].sent = 0
+    // `Wait`, never an empty `More`: the server closes a stream after 64 of those.
+    http.PullStep.Wait
+}
+
+/// Admits requests, then runs one prefill chunk or one decode step, then saves new blocks.
+priv fn Engine.step(mut en: Engine) needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } {
+    let now = std.perf.now_ns()
+    if en.count(Phase.Running) == 0 {
+        if !en.start_group(now) { return }
+    } else {
+        en.join(now)
+    }
+    en.steps += 1
+    try { en.compute()? } catch {
+        bcpp.GpuError { message } => {
+            en.fail_running(message)
+        }
+    }
+    // One block per step while requests run, so no step gets much slower. The rest once they end.
+    en.kv_save(en.count(Phase.Running) == 0)
+}
+
+/// Starts the oldest request and those that fit with it. False while it still waits for company.
+priv fn Engine.start_group(mut en: Engine, now: u64) -> bool {
+    let waiting: Vec<u64> = []
+    let prompts: Vec<Vec<u32>> = []
+    for i in 0u64..en.gens.len() {
+        if en.gens[i].phase == Phase.Waiting {
+            waiting.push(i)
+            prompts.push(en.gens[i].prompt.clone())
+        }
+    }
+    if waiting.is_empty() || now - en.gens[waiting[0]].arrived < COALESCE_NS { return false }
+    let (picked, share) = plan_group(prompts, en.slots.len(), en.rest_max())
+    // Keep the part of the cache that this group needs too.
+    let had = en.gr.prefix_len.to_u64()
+    let keep = std.num.min(common_prefix(en.shared, prompts[0]), std.num.min(share, had))
+    en.gr.truncate(keep.to_u32()) ?? en.gr.reset()
+    en.shared = prompts[0].view_of()[0..share].to_vec()
+    en.kv_group(en.gr.prefix_len.to_u64())
+    for p in picked { en.place(waiting[p]) }
+    true
+}
+
+priv fn Engine.rest_max(en: Engine) -> u64 { std.num.min(REST_MAX, en.tail.to_u64()) }
+
+/// Lets waiting requests join the running group, oldest first.
+priv fn Engine.join(mut en: Engine, now: u64) {
+    let ready: Vec<u64> = []
+    for i in 0u64..en.gens.len() {
+        if en.gens[i].phase != Phase.Waiting { continue }
+        if can_join(en.gens[i].prompt, en.shared, en.rest_max()) {
+            ready.push(i)
+        } else if now - en.gens[i].arrived >= PATIENCE_NS {
+            return
+        }
+    }
+    for i in ready { if en.slots.contains(0) { en.place(i) } }
+}
+
+/// Gives request `i` the lowest free row.
+priv fn Engine.place(mut en: Engine, i: u64) {
+    for s in 0u64..en.slots.len() {
+        if en.slots[s] != 0 { continue }
+        en.slots[s] = en.gens[i].id
+        en.gens[i].slot = s
+        en.gens[i].phase = Phase.Running
+        // The rest and every token but the last go through the tail cache.
+        let rest = (en.gens[i].prompt.len() - en.shared.len()).to_u32()
+        en.gens[i].limit = std.num.min(en.gens[i].limit, en.tail - rest + 1)
+        return
+    }
+}
+
+priv fn Engine.compute(mut en: Engine) needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
+    if en.gr.prefix_len.to_u64() < en.shared.len() { en.kv_load() }
+    let have = en.gr.prefix_len.to_u64()
+    if have < en.shared.len() {
+        let to = std.num.min(en.shared.len(), have + bcpp.PREFILL_CHUNK.to_u64())
+        en.gr.prefill(en.shared.view_of()[have..to])?
+        return
+    }
+    let rows: u64 = 0
+    for s in 0u64..en.slots.len() { if en.slots[s] != 0 { rows = s + 1 } }
+    if rows == 0 { return }
+    let base = en.shared.len()
+    // A free row between two busy ones runs a dummy token at the start of its own tail.
+    let f = Feed { tok: Vec.filled(rows, 0u32), pos: Vec.filled(rows, base.to_u32()), tail: Vec.filled(rows, 1u32) }
+    for g in en.gens {
+        if g.phase != Phase.Running { continue }
+        let at = base + g.fed.to_u64()
+        f.tok[g.slot] = if at < g.prompt.len() { g.prompt[at] } else { g.last }
+        f.pos[g.slot] = at.to_u32()
+        f.tail[g.slot] = g.fed + 1
+    }
+    en.gr.set_rows(rows.to_u32())?
+    let best = en.gr.decode_step(f.tok, f.pos, f.tail, rows.to_u32())?
+    for i in 0u64..en.gens.len() {
+        if en.gens[i].phase != Phase.Running { continue }
+        en.gens[i].fed += 1
+        // Outputs before the last prompt token are still reading the prompt.
+        if base + en.gens[i].fed.to_u64() < en.gens[i].prompt.len() { continue }
+        let slot = en.gens[i].slot
+        let t = best[slot]
+        if en.gens[i].sampler is .Some(_) {
+            let row = en.gr.logits_row(slot.to_u32())?
+            t = draw(mut en.gens[i], mut row)?
+        }
+        en.accept(i, t)
+    }
+}
+
+priv fn draw(mut g: Gen, mut row: Vec<f32>) -> u32 fails { bcpp.GpuError } {
+    let t: u32 = 0
+    if std.mem.take(mut g.sampler) is .Some(s) {
+        t = s.sample(mut row)?
+        s.accept(t)
+        g.sampler = .Some(move s)
+    }
+    t
+}
+
+/// Adds token `t` to the reply of request `i`, and ends the reply when it is over.
+priv fn Engine.accept(mut en: Engine, i: u64, t: u32) {
+    if en.host.tok.is_eog(t) {
+        en.end(i, Finish.Stop)
+        return
+    }
+    en.gens[i].last = t
+    en.gens[i].reply.made += 1
+    let text = en.gens[i].dec.push(en.host.tok.token_bytes(t))
+    let evs = en.gens[i].filter.push(text)
+    for ev in evs { en.gens[i].reply.event(ev) }
+    if en.gens[i].filter.hit.clone() is .Some(s) {
+        en.end(i, Finish.StopString(s))
+    } else if en.gens[i].reply.made >= en.gens[i].limit.to_u64() {
+        en.end(i, Finish.Length)
+    }
+}
+
+/// Ends request `i` and frees its row. The reply stays until the client has it.
+priv fn Engine.end(mut en: Engine, i: u64, why: Finish) {
+    let tail = en.gens[i].dec.finish()
+    let evs = en.gens[i].filter.push(tail)
+    for ev in evs { en.gens[i].reply.event(ev) }
+    let rest = en.gens[i].filter.finish()
+    for ev in rest { en.gens[i].reply.event(ev) }
+    en.gens[i].reply.end(why)
+    en.gens[i].phase = Phase.Done
+    en.slots[en.gens[i].slot] = 0
+}
+
+/// A GPU error ends the running group. Waiting requests get their own try on an empty cache.
+priv fn Engine.fail_running(mut en: Engine, message: str) {
+    for i in 0u64..en.gens.len() {
+        if en.gens[i].phase == Phase.Running { en.end(i, Finish.Error(message.clone())) }
+    }
+    en.shared = []
+    en.gr.reset()
+    en.kv_group(0)
+}
+
+/// A new `shared`, of which the cache holds the first `kept` tokens.
+priv fn Engine.kv_group(mut en: Engine, kept: u64) {
+    if !en.kv.on() { return }
+    en.kv_keys = kv_chain(en.kv.model_id, en.shared)
+    en.kv_saved = std.num.min(en.kv_saved, kept / KV_BLOCK.to_u64())
+    en.kv_probed = false
+}
+
+/// Loads the blocks of `shared` that come next, while they are on disk. The GPU is idle between
+/// steps. Stops at the first missing or bad block: the prefill goes on from there.
+priv fn Engine.kv_load(mut en: Engine) needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } {
+    if !en.kv.on() || en.kv_probed { return }
+    en.kv_probed = true
+    let have = en.gr.prefix_len.to_u64()
+    let n = KV_BLOCK.to_u64()
+    if have % n != 0 { return }
+    let t0 = std.perf.now_ns()
+    let b = have / n
+    while b < en.kv_keys.len() {
+        match en.kv.load(mut en.gr, b, en.kv_keys[b]) {
+            .Hit => b += 1
+            .Miss => break
+            .Bad(why) => {
+                std.sys.Stdio.eprintln("kv cache: block ${b + 1} was bad ($why), deleted it")
+                break
+            }
+            .Fault(why) => {
+                std.sys.Stdio.eprintln("kv cache: block ${b + 1} did not load: $why")
+                break
+            }
+        }
+    }
+    let got = b - have / n
+    en.kv_saved = std.num.max(en.kv_saved, b)
+    if got > 0 {
+        let ms = (std.perf.now_ns() - t0) / 1_000_000
+        std.sys.Stdio.eprintln("kv cache: loaded $got blocks, tokens $have to ${b * n}, in $ms ms")
+    }
+}
+
+/// Saves the next full block of `shared` that is in the GPU cache, or all of them when `all`.
+priv fn Engine.kv_save(mut en: Engine, all: bool) needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } {
+    if !en.kv.on() { return }
+    let ready = std.num.min(en.gr.prefix_len.to_u64() / KV_BLOCK.to_u64(), en.kv_keys.len())
+    let saved: u64 = 0
+    while en.kv_saved < ready {
+        let b = en.kv_saved
+        match en.kv.save(en.gr, b, en.kv_keys[b]) {
+            .Saved => saved += 1
+            .Had => {}
+            .NoRoom => {
+                std.sys.Stdio.eprintln("kv cache: no room for block ${b + 1}, saving nothing more for this prompt")
+                en.kv_saved = ready
+                break
+            }
+            .Failed(why) => {
+                std.sys.Stdio.eprintln("kv cache: block ${b + 1} not saved: $why")
+                en.kv_saved = ready
+                break
+            }
+        }
+        en.kv_saved = b + 1
+        if !all && saved > 0 { break }
+    }
+    if saved > 0 { std.sys.Stdio.eprintln("kv cache: saved $saved blocks, ${en.kv.file_count()} files, ${en.kv.bytes() / 1_000_000} MB") }
+}

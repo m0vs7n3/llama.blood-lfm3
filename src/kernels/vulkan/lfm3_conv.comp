@@ -1,0 +1,30 @@
+#version 450
+layout(push_constant, std430) uniform PC { uint c[5]; uint p[10]; uint o[8]; } pc;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set=0, binding=0) readonly buffer B0 { float x[]; } b0;
+layout(std430, set=0, binding=1) readonly buffer B1 { float w[]; } b1;
+layout(std430, set=0, binding=2) buffer B2 { float s[]; } b2;
+layout(std430, set=0, binding=3) writeonly buffer B3 { float y[]; } b3;
+
+void main() {
+    uint ch = gl_GlobalInvocationID.x;
+    uint rows = pc.p[0], E = pc.p[1], K = pc.p[2], cols = pc.p[3];
+    if (ch >= E) return;
+    uint xo = pc.o[0] >> 2, wo = pc.o[1] >> 2, so = pc.o[2] >> 2, yo = pc.o[3] >> 2;
+    for (uint t = 0; t < rows; t++) {
+        uint base = xo + t * 3u * E;
+        float bb = b0.x[base + ch];
+        float cc = b0.x[base + E + ch];
+        float xx = b0.x[base + 2u * E + ch];
+        float h = bb * xx;
+        float acc = h * b1.w[wo + ch * K + (K - 1u)];
+        for (uint j = 0; j < cols; j++) {
+            acc += b2.s[so + j * E + ch] * b1.w[wo + ch * K + j];
+        }
+        b3.y[yo + t * E + ch] = cc * acc;
+        for (uint j = 0; j + 1u < cols; j++) {
+            b2.s[so + j * E + ch] = b2.s[so + (j + 1u) * E + ch];
+        }
+        b2.s[so + (cols - 1u) * E + ch] = h;
+    }
+}

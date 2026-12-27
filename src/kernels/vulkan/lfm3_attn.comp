@@ -1,0 +1,147 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+layout(push_constant, std430) uniform PC { uint c[5]; uint p[10]; uint o[8]; } pc;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set=0, binding=0) readonly buffer B0 { float x[]; } b0;
+layout(std430, set=0, binding=1) readonly buffer B1 { uint w[]; } b1;
+layout(std430, set=0, binding=2) readonly buffer B2 { uvec2 w2[]; } b2;
+layout(std430, set=0, binding=3) writeonly buffer B3 { float x[]; } b3;
+layout(std430, set=0, binding=5) readonly buffer B5 { uint x[]; } b5;
+
+shared float qs[128];
+shared float scores[256];
+shared float wts[256];
+shared uint slots[256];
+shared float red[8];
+shared float red2[8];
+shared float vp0[256];
+shared float vp1[256];
+shared float vp2[256];
+shared float vp3[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = gl_SubgroupInvocationID;
+    uint warp = gl_SubgroupID;
+    uint nwarp = gl_NumSubgroups;
+    uint gid = gl_WorkGroupID.x;
+    uint rows = pc.p[0], H = pc.p[1], G = pc.p[2], D = pc.p[3];
+    uint cap = pc.p[4], window = pc.p[6];
+    float scale = uintBitsToFloat(pc.p[7]);
+    if (gid >= rows * H) return;
+    uint row = gid / H, h = gid % H;
+    uint r = H / G, g = h / r;
+    uint qo = pc.o[0] >> 2, ko = pc.o[1], vo = pc.o[2], oo = pc.o[3] >> 2;
+    uint qidx = gid * D;
+    if (tid < D) qs[tid] = b0.x[qo + qidx + tid];
+    barrier();
+    uint pos = b5.x[row];
+    uint start = window == 0 ? 0 : (pos + 1u > window ? pos + 1u - window : 0u);
+    uint total = pos - start + 1u;
+    uint kvbase = g * cap * D;
+    uint kq_base = ko >> 2; // word base of K cache
+    float m = -3.4e38;
+    float z = 0.0;
+    float out0 = 0.0;
+    float out1 = 0.0;
+    float out2 = 0.0;
+    float out3 = 0.0;
+    uint tg = tid >> 5;      // warp: eight groups of 32 tokens
+    uint pair4 = tid & 31u;  // four output dims per thread
+    uint d4 = 4u * pair4;
+    for (uint base = 0u; base < total; base += 256u) {
+        // Scores: each warp computes one token's dot product at a time (coalesced K loads).
+        for (uint t = warp; t < 256u; t += nwarp) {
+            uint si = base + t;
+            uint slot = 0u;
+            float sc = -3.4e38;
+            if (si < total) {
+                uint j = start + si;
+                slot = window == 0 ? j : (j % cap);
+                uint kq = kq_base + (kvbase + slot * D) / 2u;
+                float dotv = 0.0;
+                uint half_words = D >> 1;
+                for (uint c2 = lane; c2 < half_words; c2 += 32u) {
+                    vec2 kv = unpackHalf2x16(b1.w[kq + c2]);
+                    dotv += qs[2u * c2] * kv.x;
+                    dotv += qs[2u * c2 + 1u] * kv.y;
+                }
+                sc = subgroupAdd(dotv) * scale;
+            }
+            if (lane == 0u) {
+                scores[t] = sc;
+                slots[t] = slot;
+            }
+        }
+        barrier();
+        // Online softmax over this 256-token block.
+        float sc = scores[tid];
+        float wmax = subgroupMax(sc);
+        if (lane == 0u) red[warp] = wmax;
+        barrier();
+        float cmax = red[0];
+        for (uint i = 1u; i < nwarp; i++) cmax = max(cmax, red[i]);
+        float nm = max(m, cmax);
+        float alpha = z > 0.0 ? exp(m - nm) : 0.0;
+        float w = exp(sc - nm);
+        wts[tid] = w;
+        float wsum = subgroupAdd(w);
+        if (lane == 0u) red2[warp] = wsum;
+        barrier();
+        float csum = red2[0];
+        for (uint i = 1u; i < nwarp; i++) csum += red2[i];
+        z = z * alpha + csum;
+        m = nm;
+        out0 *= alpha;
+        out1 *= alpha;
+        out2 *= alpha;
+        out3 *= alpha;
+        // Values: eight warps, each owns 32 tokens and 4 output dims per lane (uvec2 V loads).
+        if (d4 < D) {
+            uint t0 = tg * 32u;
+            uint vbase = (vo >> 3) + ((kvbase + d4) >> 2);
+            for (uint i = 0u; i < 32u; i++) {
+                uint t = t0 + i;
+                if (base + t >= total) break;
+                float wv = wts[t];
+                uint sl = slots[t];
+                uvec2 vv = b2.w2[vbase + sl * (D >> 2)];
+                vec2 a = unpackHalf2x16(vv.x);
+                vec2 b = unpackHalf2x16(vv.y);
+                out0 += wv * a.x;
+                out1 += wv * a.y;
+                out2 += wv * b.x;
+                out3 += wv * b.y;
+            }
+        }
+        barrier();
+    }
+    if (d4 < D) {
+        uint vi = tg * 32u + pair4;
+        vp0[vi] = out0;
+        vp1[vi] = out1;
+        vp2[vi] = out2;
+        vp3[vi] = out3;
+    }
+    barrier();
+    if (tid < (D >> 2)) {
+        float s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+        for (uint g = 0u; g < 8u; g++) {
+            uint vi = g * 32u + tid;
+            s0 += vp0[vi]; s1 += vp1[vi]; s2 += vp2[vi]; s3 += vp3[vi];
+        }
+        uint ob = oo + qidx + 4u * tid;
+        if (z > 0.0) {
+            b3.x[ob] = s0 / z;
+            b3.x[ob + 1u] = s1 / z;
+            b3.x[ob + 2u] = s2 / z;
+            b3.x[ob + 3u] = s3 / z;
+        } else {
+            b3.x[ob] = 0.0;
+            b3.x[ob + 1u] = 0.0;
+            b3.x[ob + 2u] = 0.0;
+            b3.x[ob + 3u] = 0.0;
+        }
+    }
+}

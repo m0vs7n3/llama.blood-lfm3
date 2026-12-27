@@ -1,0 +1,192 @@
+#version 450
+// Full-attention prefill kernel (window == 0): one threadgroup handles 4 consecutive query
+// rows of one head. Each K load feeds 4 query dots and each V load feeds 4 row outputs;
+// all 256 threads split the 128 V dims x 2 key halves.
+layout(push_constant, std430) uniform PC { uint c[5]; uint p[10]; uint o[8]; } pc;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set=0, binding=0) readonly buffer B0 { float x[]; } b0;
+layout(std430, set=0, binding=1) readonly buffer B1 { uint w[]; } b1;
+layout(std430, set=0, binding=2) readonly buffer B2 { uint w[]; } b2;
+layout(std430, set=0, binding=3) writeonly buffer B3 { float x[]; } b3;
+
+shared float qs[4 * 128];
+shared float wts[4 * 256];
+shared float red[4 * 256];
+shared float addv[4 * 128];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint gid = gl_WorkGroupID.x;
+    uint rows = pc.p[0], H = pc.p[1], G = pc.p[2], D = pc.p[3];
+    uint cap = pc.p[4], pos0 = pc.p[5];
+    float scale = uintBitsToFloat(pc.p[7]);
+    uint h = gid % H;
+    uint r0 = (gid / H) * 4u;
+    if (r0 >= rows) return;
+    uint r = H / G, gkv = h / r;
+    uint qo = pc.o[0] >> 2, ko = pc.o[1], vo = pc.o[2], oo = pc.o[3] >> 2;
+    uint kvbase = gkv * cap * D;
+    uint gvalid = rows - r0;
+    if (gvalid > 4u) gvalid = 4u;
+    if (tid < D) {
+        qs[0u * D + tid] = b0.x[qo + ((r0 + 0u) * H + h) * D + tid];
+        qs[1u * D + tid] = (gvalid > 1u) ? b0.x[qo + ((r0 + 1u) * H + h) * D + tid] : 0.0;
+        qs[2u * D + tid] = (gvalid > 2u) ? b0.x[qo + ((r0 + 2u) * H + h) * D + tid] : 0.0;
+        qs[3u * D + tid] = (gvalid > 3u) ? b0.x[qo + ((r0 + 3u) * H + h) * D + tid] : 0.0;
+    }
+    barrier();
+    uint pbase = pos0 + r0;
+    uint max_total = pbase + gvalid;
+    uint dw = D >> 1;
+    uint vbasew = (vo + 2u * kvbase) >> 2;
+    float m0 = -3.4e38, m1 = -3.4e38, m2 = -3.4e38, m3 = -3.4e38;
+    float z0 = 0.0, z1 = 0.0, z2 = 0.0, z3 = 0.0;
+    float out0 = 0.0, out1 = 0.0, out2 = 0.0, out3 = 0.0;
+    uint d = tid & 127u;
+    uint khalf = tid >> 7;
+    uint vqd = d >> 1;
+    uint vpar = d & 1u;
+
+    for (uint base = 0u; base < max_total; base += 256u) {
+        uint j = base + tid;
+        bool inr = j < max_total;
+        bool v0 = j <= pbase;
+        bool v1 = (gvalid > 1u) && (j <= pbase + 1u);
+        bool v2 = (gvalid > 2u) && (j <= pbase + 2u);
+        bool v3 = (gvalid > 3u) && (j <= pbase + 3u);
+        float d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;
+        if (inr) {
+            uint kbo = ko + 2u * (kvbase + j * D);
+            for (uint c = 0u; c < D; c += 8u) {
+                uint q = (kbo + 2u * c) >> 2;
+                vec2 h0 = unpackHalf2x16(b1.w[q]);
+                vec2 h1 = unpackHalf2x16(b1.w[q + 1u]);
+                vec2 h2 = unpackHalf2x16(b1.w[q + 2u]);
+                vec2 h3 = unpackHalf2x16(b1.w[q + 3u]);
+                d0 += qs[c] * h0.x;
+                d0 += qs[c + 1u] * h0.y;
+                d0 += qs[c + 2u] * h1.x;
+                d0 += qs[c + 3u] * h1.y;
+                d0 += qs[c + 4u] * h2.x;
+                d0 += qs[c + 5u] * h2.y;
+                d0 += qs[c + 6u] * h3.x;
+                d0 += qs[c + 7u] * h3.y;
+                d1 += qs[D + c] * h0.x;
+                d1 += qs[D + c + 1u] * h0.y;
+                d1 += qs[D + c + 2u] * h1.x;
+                d1 += qs[D + c + 3u] * h1.y;
+                d1 += qs[D + c + 4u] * h2.x;
+                d1 += qs[D + c + 5u] * h2.y;
+                d1 += qs[D + c + 6u] * h3.x;
+                d1 += qs[D + c + 7u] * h3.y;
+                d2 += qs[2u * D + c] * h0.x;
+                d2 += qs[2u * D + c + 1u] * h0.y;
+                d2 += qs[2u * D + c + 2u] * h1.x;
+                d2 += qs[2u * D + c + 3u] * h1.y;
+                d2 += qs[2u * D + c + 4u] * h2.x;
+                d2 += qs[2u * D + c + 5u] * h2.y;
+                d2 += qs[2u * D + c + 6u] * h3.x;
+                d2 += qs[2u * D + c + 7u] * h3.y;
+                d3 += qs[3u * D + c] * h0.x;
+                d3 += qs[3u * D + c + 1u] * h0.y;
+                d3 += qs[3u * D + c + 2u] * h1.x;
+                d3 += qs[3u * D + c + 3u] * h1.y;
+                d3 += qs[3u * D + c + 4u] * h2.x;
+                d3 += qs[3u * D + c + 5u] * h2.y;
+                d3 += qs[3u * D + c + 6u] * h3.x;
+                d3 += qs[3u * D + c + 7u] * h3.y;
+            }
+        }
+        float s0 = v0 ? d0 * scale : -3.4e38;
+        float s1 = v1 ? d1 * scale : -3.4e38;
+        float s2 = v2 ? d2 * scale : -3.4e38;
+        float s3 = v3 ? d3 * scale : -3.4e38;
+        red[tid] = s0;
+        red[256u + tid] = s1;
+        red[512u + tid] = s2;
+        red[768u + tid] = s3;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1u) {
+            if (tid < s) {
+                red[tid] = max(red[tid], red[tid + s]);
+                red[256u + tid] = max(red[256u + tid], red[256u + tid + s]);
+                red[512u + tid] = max(red[512u + tid], red[512u + tid + s]);
+                red[768u + tid] = max(red[768u + tid], red[768u + tid + s]);
+            }
+            barrier();
+        }
+        float cm0 = red[0], cm1 = red[256], cm2 = red[512], cm3 = red[768];
+        barrier();
+        float nm0 = max(m0, cm0), nm1 = max(m1, cm1), nm2 = max(m2, cm2), nm3 = max(m3, cm3);
+        float a0 = z0 > 0.0 ? exp(m0 - nm0) : 0.0;
+        float a1 = z1 > 0.0 ? exp(m1 - nm1) : 0.0;
+        float a2 = z2 > 0.0 ? exp(m2 - nm2) : 0.0;
+        float a3 = z3 > 0.0 ? exp(m3 - nm3) : 0.0;
+        float w0 = v0 ? exp(s0 - nm0) : 0.0;
+        float w1 = v1 ? exp(s1 - nm1) : 0.0;
+        float w2 = v2 ? exp(s2 - nm2) : 0.0;
+        float w3 = v3 ? exp(s3 - nm3) : 0.0;
+        wts[tid] = w0;
+        wts[256u + tid] = w1;
+        wts[512u + tid] = w2;
+        wts[768u + tid] = w3;
+        red[tid] = w0;
+        red[256u + tid] = w1;
+        red[512u + tid] = w2;
+        red[768u + tid] = w3;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1u) {
+            if (tid < s) {
+                red[tid] += red[tid + s];
+                red[256u + tid] += red[256u + tid + s];
+                red[512u + tid] += red[512u + tid + s];
+                red[768u + tid] += red[768u + tid + s];
+            }
+            barrier();
+        }
+        float cs0 = red[0], cs1 = red[256], cs2 = red[512], cs3 = red[768];
+        barrier();
+        z0 = z0 * a0 + cs0;
+        z1 = z1 * a1 + cs1;
+        z2 = z2 * a2 + cs2;
+        z3 = z3 * a3 + cs3;
+        uint nvalid = max_total - base;
+        if (nvalid > 256u) nvalid = 256u;
+        uint t0 = khalf * 128u;
+        uint t1 = t0 + 128u;
+        if (t1 > nvalid) t1 = nvalid;
+        float p0 = 0.0, p1 = 0.0, p2 = 0.0, p3 = 0.0;
+        uint vq = vbasew + (base + t0) * dw + vqd;
+        for (uint t = t0; t < t1; t++) {
+            float vv = unpackHalf2x16(b2.w[vq] >> (16u * vpar)).x;
+            p0 += wts[t] * vv;
+            p1 += wts[256u + t] * vv;
+            p2 += wts[512u + t] * vv;
+            p3 += wts[768u + t] * vv;
+            vq += dw;
+        }
+        if (khalf == 1u) {
+            addv[d] = p0;
+            addv[128u + d] = p1;
+            addv[256u + d] = p2;
+            addv[384u + d] = p3;
+        }
+        barrier();
+        if (khalf == 0u) {
+            out0 = out0 * a0 + (p0 + addv[d]);
+            out1 = out1 * a1 + (p1 + addv[128u + d]);
+            out2 = out2 * a2 + (p2 + addv[256u + d]);
+            out3 = out3 * a3 + (p3 + addv[384u + d]);
+        }
+        m0 = nm0; m1 = nm1; m2 = nm2; m3 = nm3;
+        barrier();
+    }
+    if (khalf == 0u) {
+        uint ob = oo + h * D + d;
+        uint hs = H * D;
+        if (gvalid > 0u) b3.x[ob + (r0 + 0u) * hs] = z0 > 0.0 ? out0 / z0 : 0.0;
+        if (gvalid > 1u) b3.x[ob + (r0 + 1u) * hs] = z1 > 0.0 ? out1 / z1 : 0.0;
+        if (gvalid > 2u) b3.x[ob + (r0 + 2u) * hs] = z2 > 0.0 ? out2 / z2 : 0.0;
+        if (gvalid > 3u) b3.x[ob + (r0 + 3u) * hs] = z3 > 0.0 ? out3 / z3 : 0.0;
+    }
+}
