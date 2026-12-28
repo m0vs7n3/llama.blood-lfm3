@@ -1,0 +1,26 @@
+{
+ "label": "official_longctx_32768",
+ "model": "LFM3-1.7B-Q4_K_M.gguf",
+ "prompt_file": "prompts/long_32k.txt",
+ "prompt_note": "9 x shared_3072.txt + 9000-byte prefix of mid_2k.txt; tokenizer count verified by bcpp tokenize",
+ "prompt_tokens": 32751,
+ "ctx": 32768,
+ "n": 8,
+ "tokens": [
+  34,
+  378,
+  1789,
+  207,
+  360,
+  2335,
+  2861,
+  8207
+ ],
+ "prefill_ms": 103756,
+ "decode_ms": 98,
+ "prefill_tok_s": 315,
+ "decode_tok_s": 81,
+ "wall_s": 103.85,
+ "peak_rss_mib": 1559.8,
+ "matches_baseline_tokens": true
+}

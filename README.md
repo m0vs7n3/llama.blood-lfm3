@@ -45,15 +45,33 @@ and are governed by the LFM Open License v1.0 (`LFM_OPEN_LICENSE.txt`).
 
 ## Benchmarks
 
-Apple M5, Vulkan compute (no other GPU process running), official LFM3-1.7B Q4_K_M,
-`bench/bench_lfm3.py` (rounds=3, warmup=1):
+Apple M5, Vulkan compute (one GPU process at a time), Q4_K_M models.
+**Baseline** = the initial port recorded in `bench/results/baseline_*.json`;
+**Blood** = the current build recorded in `bench/results/blood_*.json`.
 
-| Benchmark | Prefill | Decode | Peak RSS |
+`bench/bench_lfm3.py` with the 3,292-token `shared_3072` prompt (n=32, ctx=4096,
+rounds=3, warmup=1), and the long-context config (32,751-token prompt, ctx=32768, n=8):
+
+| Workload | Baseline | Blood | Speedup |
 |---|---:|---:|---:|
-| 3,292-token prompt (`shared_3072`), n=32 | 6,853 ms · **480 tok/s** | 325 ms · **98.5 tok/s** | ~1.22 GiB |
-| `Hello`, n=8 | 10 ms | ~74 ms (108 tok/s) | **1,224 MiB** |
-| 4,081-token prompt, n=8 | 8,704 ms · 469 tok/s | 74 ms · 108 tok/s | 1,224 MiB |
-| 40,977-token prompt (`--ctx 49152`), n=2 | 151.2 s · 271 tok/s | 23 ms | 1,750 MiB |
+| LFM3-1.7B prefill | 12,946 ms · 254.3 tok/s | **6,783 ms · 485.3 tok/s** | **1.91×** |
+| LFM3-1.7B decode | 1,246 ms · 25.7 tok/s | **321 ms · 99.7 tok/s** | **3.88×** |
+| LFM3-1.7B-Cyber prefill | 13,179 ms · 249.8 tok/s | **6,784 ms · 485.3 tok/s** | **1.94×** |
+| LFM3-1.7B-Cyber decode | 1,272 ms · 25.2 tok/s | **323 ms · 99.1 tok/s** | **3.94×** |
+| Official longctx 32,751 tok (ctx 32768, n=8) | 432.8 s · 75.7 tok/s prefill | **103.8 s · 315 tok/s** | **4.17×** |
+| Official longctx peak RSS | 2,125 MiB | **1,560 MiB** | — |
+
+Generated tokens match the baseline token-for-token in every run (the 32,751-token
+prompt also matches the llama.cpp oracle tokens). The baseline results were recorded on
+an earlier build of this port; the same benchmark script and protocol were used for both.
+
+Other measurements on the current build:
+
+| Measurement | Result |
+|---|---:|
+| `Hello`, n=8 | prefill 10 ms, decode ~74 ms (108 tok/s), peak RSS 1,224 MiB |
+| 4,081-token prompt, n=8 | prefill 8,704 ms · 469 tok/s, decode 74 ms, peak RSS 1,224 MiB |
+| 40,977-token prompt (`--ctx 49152`), n=2 | prefill 151.2 s · 271 tok/s, peak RSS 1,750 MiB |
 
 Memory on the 1.10 GB files (peak `VmHWM`, `smaps_rollup` Anonymous ~50 MiB; weights are
 file-backed and reclaimable):

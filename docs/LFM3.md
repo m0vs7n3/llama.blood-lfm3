@@ -79,17 +79,32 @@ Token behaviour vs FP16 (greedy, same oracle prompts as the parity suite):
 Six short greedy prompts and the 3,292-token `shared_3072` prompt (32 tokens) also match
 FP16 exactly with `--kv-q8`. `--json` reports `"kv_q8": true|false`.
 
-## Benchmarks
+## Benchmarks: baseline vs Blood
 
-Official LFM3-1.7B Q4_K_M, Vulkan, one GPU process at a time (e.g. under `flock`), no
-other GPU process resident:
+Apple M5, Vulkan, one GPU process at a time (e.g. under `flock`). Baseline = initial port
+(`bench/results/baseline_*.json`), Blood = current build (`bench/results/blood_*.json`),
+same prompt and protocol. `bench/bench_lfm3.py --file prompts/shared_3072.txt --n 32
+--ctx 4096 --rounds 3 --warmup 1`; longctx = `--file prompts/long_32k.txt --ctx 32768
+--n 8`.
 
-- `bench/bench_lfm3.py MODEL --file PROMPT --n 32 --ctx 4096 --rounds 3 --warmup 1`
-  (3,292-token prompt): prefill ~476-486 tok/s, decode ~94-98.5 tok/s.
-- Short prompt `Hello`, n=64: decode ~99-104 tok/s.
-- 32K+ prompt: 40,977 tokens at `--ctx 49152` ran in 151 s prefill (271 tok/s) at
-  1,750 MiB peak RSS (weights file-backed + 609 MB FP16 KV; ~48 MiB anonymous).
-- `bench/bench_lfm3.py` records JSON summaries (see `bench/results/`).
+| Workload | Baseline | Blood | Speedup |
+|---|---:|---:|---:|
+| LFM3-1.7B prefill (3,292 tok) | 12,946 ms · 254.3 tok/s | **6,783 ms · 485.3 tok/s** | **1.91×** |
+| LFM3-1.7B decode (n=32) | 1,246 ms · 25.7 tok/s | **321 ms · 99.7 tok/s** | **3.88×** |
+| LFM3-1.7B-Cyber prefill (3,292 tok) | 13,179 ms · 249.8 tok/s | **6,784 ms · 485.3 tok/s** | **1.94×** |
+| LFM3-1.7B-Cyber decode (n=32) | 1,272 ms · 25.2 tok/s | **323 ms · 99.1 tok/s** | **3.94×** |
+| Official longctx prefill (32,751 tok, ctx 32768) | 432,833 ms · 75.7 tok/s | **103,756 ms · 315 tok/s** | **4.17×** |
+| Official longctx prefill+8 decode (wall) | 434.07 s | **103.85 s** | **4.18×** |
+| Official longctx peak RSS | 2,125.2 MiB | **1,559.8 MiB** | — |
+
+Tokens match the baseline exactly on every run (including the 32,751-token prompt, whose
+tokens also match the llama.cpp oracle). Additional current-build measurements:
+
+- `Hello`, n=64: decode ~99-104 tok/s; peak RSS 1,224 MiB.
+- 40,977 tokens at `--ctx 49152`: prefill 151.2 s (271 tok/s), 1,750 MiB peak RSS
+  (weights file-backed + 609 MB FP16 KV; ~48 MiB anonymous).
+- `--ctx 32768`: 1,561 MiB peak RSS FP16, 1,373 MiB with `--kv-q8`.
+- `bench/bench_lfm3.py` records JSON summaries in `bench/results/`.
 
 ## Server
 
