@@ -40,12 +40,6 @@ exceptions are listed here. Every entry has a reason, owner and expiry.
 - rule: over_loc_budget
 
 ## src/kernels/vulkan/**
-- reason: Structural GLSL per-unit preamble/layout and include-helper repetition after inc/*.inc dedupe; not duplicated logic (one residual duplicate in mul_mm_dec_q6_K_r1h.comp is queued for kernel-slimmer).
-- owner: m0vs7n3
-- expiry: 2027-06-30
-- rule: duplicate_function
-
-## src/kernels/vulkan/**
 - reason: Structural GLSL per-unit preamble/layout and include-helper repetition after inc/*.inc dedupe; kernel bodies share boilerplate layout/bindings, not algorithm logic.
 - owner: m0vs7n3
 - expiry: 2027-06-30
