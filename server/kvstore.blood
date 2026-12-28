@@ -18,8 +18,6 @@ pub const KV_BLOCK: u32 = 256
 /// Change it when the file format or what K and V mean changes: every old file stops matching.
 pub const KV_VERSION: u32 = 1
 pub const KV_HEADER: u64 = 128
-/// Disk space a save must leave free.
-pub const KV_RESERVE: u64 = 10_000_000_000
 priv const KV_F16: u32 = 1
 priv const MODE_DIR: u32 = 448
 priv const MODE_FILE: u32 = 384

@@ -29,7 +29,6 @@ Notes:
 import argparse
 import json
 import os
-import shutil
 import statistics
 import subprocess
 import sys
@@ -39,11 +38,8 @@ import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SHARED = os.path.join(ROOT, "tests", "prompts", "shared_3072.txt")
-
-
-def env_with_libs():
-    env = os.environ.copy()
-    return env
+sys.path.insert(0, os.path.join(ROOT, "tests"))
+from lfm3_common import env_with_libs, find_llama_server, read_eos_ids  # noqa: E402
 
 
 def run_cmd(cmd, timeout, sample_proc=False):
@@ -139,15 +135,6 @@ def make_over_prompt(tmp, binp, model, ctx):
         reps += 1
 
 
-def find_llama_server(override):
-    cands = [override, os.environ.get("LLAMA_SERVER"), shutil.which("llama-server"),
-             os.path.join(ROOT, "bench/baseline/llama-b13707/llama-server")]
-    for c in cands:
-        if c and os.path.isfile(c) and os.access(c, os.X_OK):
-            return c
-    return None
-
-
 def oracle_tokens(model, prompt_path, ctx, n, port, server_override, timeout):
     prompt = open(prompt_path, encoding="utf-8").read()
     server = find_llama_server(server_override)
@@ -194,15 +181,6 @@ def oracle_tokens(model, prompt_path, ctx, n, port, server_override, timeout):
         except Exception:
             srv.kill()
             srv.wait()
-
-
-def read_eos_ids(model):
-    try:
-        sys.path.insert(0, os.path.join(ROOT, "tests"))
-        import check_lfm3_parity as parity
-        return parity.read_gguf_eos_ids(model)
-    except Exception:
-        return set()
 
 
 def main():

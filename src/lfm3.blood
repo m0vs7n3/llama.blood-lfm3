@@ -1158,30 +1158,6 @@ priv fn lfm3_peak_rss_kib() -> u64 needs { std.sys.Fs } {
     0
 }
 
-priv fn lfm3_write_out(text: str) needs { std.sys.Stdio } fails { GpuError } {
-    try { std.sys.Stdio.write_out(std.bytes.of_str(text))? } catch {
-        std.sys.IoError { .. } => fail GpuError { message: "cannot write to stdout" }
-    }
-}
-
-priv fn lfm3_read_file(file: str) -> str needs { std.sys.Fs } fails { GpuError } {
-    try { std.sys.Fs.read_text(file)? } catch {
-        std.sys.IoError { .. } => fail GpuError { message: "cannot read $file" },
-        std.Malformed { .. } => fail GpuError { message: "$file is not UTF-8" },
-    }
-}
-
-priv fn lfm3_json_ids(ids: [u32]) -> str {
-    let s: str = "["
-    for i in 0u64..ids.len() {
-        if i > 0 { s.push(", ") }
-        s.push("${ids[i]}")
-    }
-    s.push("]")
-    s
-}
-
-
 /// Sampling defaults for the LFM3 family: temperature 0.1, top-k 50, top-p 0.95, and repeat
 /// penalty 1.1. The first, top-k, and penalty come from the official GGUF `general.sampling.*`
 /// metadata; top-p 0.95 matches llama.cpp's default and the BloodLFM reference.
@@ -1199,16 +1175,6 @@ pub fn lfm3_chat_params() -> SampleParams {
 
 priv fn lfm3_json_str(s: str) -> str { std.json.encode<str>(s) }
 
-priv fn lfm3_json_str_list(xs: [str]) -> str {
-    let out: str = "["
-    for i in 0u64..xs.len() {
-        if i > 0 { out.push(", ") }
-        out.push(lfm3_json_str(xs[i]))
-    }
-    out.push("]")
-    out
-}
-
 priv fn lfm3_json_calls(names: [str], args: [str]) -> str {
     let out: str = "["
     for i in 0u64..names.len() {
@@ -1224,7 +1190,7 @@ priv fn lfm3_json_calls(names: [str], args: [str]) -> str {
 }
 
 priv fn lfm3_parse_tools_file(file: str) -> Vec<str> needs { std.sys.Fs } fails { GpuError } {
-    let text = lfm3_read_file(file)?
+    let text = read_text_file(file)?
     let v = try { std.json.Value.parse(text)? } catch {
         std.json.Bad { .. } => fail GpuError { message: "tools file $file is not valid JSON" },
     }
@@ -1335,7 +1301,7 @@ pub fn lfm3_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails {
     if !sampling_any && !chat { sp = SampleParams.greedy() }
     if !sp.is_plain_greedy() && !have_seed { sp.seed = std.perf.now_ns() }
     let sampling = !sp.is_plain_greedy()
-    let text = if have_prompt { prompt } else { lfm3_read_file(file)? }
+    let text = if have_prompt { prompt } else { read_text_file(file)? }
     let g = Gpu.open()?
     let m = Lfm3Model.open(g, model_path)?
     let tok = Tokenizer.from_head(m.head)?
@@ -1448,18 +1414,18 @@ pub fn lfm3_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails {
         let tele = "\"generated\": $ngen, \"prefill_tok_s\": $ptok_s, \"decode_tok_s\": $dtok_s, \"est_decode_gbs\": $gbs, \"model_bytes\": ${m.file_len}, \"peak_rss_kib\": $peak_kib, \"kv_q8\": $kv_json"
         if chat {
             let rep = lfm3_parse_reply_from(final_text, !no_think)
-            lfm3_write_out("{\"prompt_ids\": ${lfm3_json_ids(ids)}, \"tokens\": ${lfm3_json_ids(generated)}, \"prompt_tokens\": $np, \"prefill_ms\": $pms, \"decode_ms\": $dms, $tele, \"cache\": \"${cache_status}\", \"content\": ${lfm3_json_str(rep.content)}, \"thinking\": ${lfm3_json_str(rep.thinking)}, \"tool_calls\": ${lfm3_json_calls(rep.tool_names, rep.tool_args_json)}}\n")?
+            write_out("{\"prompt_ids\": ${json_ids(ids)}, \"tokens\": ${json_ids(generated)}, \"prompt_tokens\": $np, \"prefill_ms\": $pms, \"decode_ms\": $dms, $tele, \"cache\": \"${cache_status}\", \"content\": ${lfm3_json_str(rep.content)}, \"thinking\": ${lfm3_json_str(rep.thinking)}, \"tool_calls\": ${lfm3_json_calls(rep.tool_names, rep.tool_args_json)}}\n")?
         } else {
-            lfm3_write_out("{\"prompt_ids\": ${lfm3_json_ids(ids)}, \"tokens\": ${lfm3_json_ids(generated)}, \"prompt_tokens\": $np, \"prefill_ms\": $pms, \"decode_ms\": $dms, $tele, \"cache\": \"${cache_status}\"}\n")?
+            write_out("{\"prompt_ids\": ${json_ids(ids)}, \"tokens\": ${json_ids(generated)}, \"prompt_tokens\": $np, \"prefill_ms\": $pms, \"decode_ms\": $dms, $tele, \"cache\": \"${cache_status}\"}\n")?
         }
     } else if chat {
         let rep = lfm3_parse_reply_from(final_text, !no_think)
-        if !rep.content.is_empty() { lfm3_write_out("${rep.content}\n")? }
+        if !rep.content.is_empty() { write_out("${rep.content}\n")? }
         for k in 0u64..rep.tool_names.len() {
-            lfm3_write_out("<tool_call> ${rep.tool_names[k]} ${rep.tool_args_json[k]}\n")?
+            write_out("<tool_call> ${rep.tool_names[k]} ${rep.tool_args_json[k]}\n")?
         }
     } else {
-        if !chat { lfm3_write_out(final_text)? }
-        lfm3_write_out("\n")?
+        if !chat { write_out(final_text)? }
+        write_out("\n")?
     }
 }

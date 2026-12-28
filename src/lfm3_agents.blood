@@ -3,21 +3,8 @@
 /// from that state.
 namespace bcpp
 
-priv fn la_write(text: str) needs { std.sys.Stdio } fails { GpuError } {
-    try { std.sys.Stdio.write_out(std.bytes.of_str(text))? } catch {
-        std.sys.IoError { .. } => fail GpuError { message: "cannot write to stdout" },
-    }
-}
-
-priv fn la_read_file(file: str) -> str needs { std.sys.Fs } fails { GpuError } {
-    try { std.sys.Fs.read_text(file)? } catch {
-        std.sys.IoError { .. } => fail GpuError { message: "cannot read $file" },
-        std.Malformed { .. } => fail GpuError { message: "$file is not UTF-8" },
-    }
-}
-
 priv fn la_parse_suffixes(file: str) -> Vec<str> needs { std.sys.Fs } fails { GpuError } {
-    let text = la_read_file(file)?
+    let text = read_text_file(file)?
     let v = try { std.json.Value.parse(text)? } catch {
         std.json.Bad { .. } => fail GpuError { message: "suffixes file $file is not valid JSON" },
     }
@@ -72,7 +59,7 @@ pub fn lfm3_agents_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } 
         i += 1
     }
     if !have_prefix || !have_suffixes || !have_n || n == 0 { fail GpuError { message: usage } }
-    let prefix_text = la_read_file(prefix_file)?
+    let prefix_text = read_text_file(prefix_file)?
     let suffixes = la_parse_suffixes(suffixes_file)?
     if suffixes.len() == 0 || suffixes.len() > 16 { fail GpuError { message: "suffixes must hold 1 to 16 strings, got ${suffixes.len()}" } }
     let g = Gpu.open()?
@@ -158,10 +145,10 @@ pub fn lfm3_agents_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } 
         let rows_json: str = "["
         for a in 0u64..outputs.len() {
             if a > 0 { rows_json.push(", ") }
-            rows_json.push(lfm3_json_ids(outputs[a]))
+            rows_json.push(json_ids(outputs[a]))
         }
         rows_json.push("]")
-        la_write("{\"prefix_tokens\": ${prefix_ids.len()}, \"suffix_lens\": ${lfm3_json_ids(suffix_lens)}, \"agents\": ${outputs.len()}, \"tokens\": $rows_json, \"cache\": \"$cache_status\", \"prefill_ms\": ${(t1 - t0) / 1_000_000}, \"decode_ms\": ${(t2 - t1) / 1_000_000}}\n")?
+        write_out("{\"prefix_tokens\": ${prefix_ids.len()}, \"suffix_lens\": ${json_ids(suffix_lens)}, \"agents\": ${outputs.len()}, \"tokens\": $rows_json, \"cache\": \"$cache_status\", \"prefill_ms\": ${(t1 - t0) / 1_000_000}, \"decode_ms\": ${(t2 - t1) / 1_000_000}}\n")?
     } else {
         for a in 0u64..outputs.len() {
             let dec = Utf8Decoder.new()
@@ -169,7 +156,7 @@ pub fn lfm3_agents_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } 
             for t in outputs[a] { line.push(dec.push(tok.token_bytes(t))) }
             line.push(dec.finish())
             line.push("\n")
-            la_write(line)?
+            write_out(line)?
         }
     }
 }

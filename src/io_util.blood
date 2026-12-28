@@ -1,0 +1,25 @@
+/// Small stdio/text helpers shared by the CLI commands.
+namespace bcpp
+
+pub fn read_text_file(file: str) -> str needs { std.sys.Fs } fails { GpuError } {
+    try { std.sys.Fs.read_text(file)? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "cannot read $file" },
+        std.Malformed { .. } => fail GpuError { message: "$file is not UTF-8" },
+    }
+}
+
+pub fn write_out(text: str) needs { std.sys.Stdio } fails { GpuError } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str(text))? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "cannot write to stdout" }
+    }
+}
+
+pub fn json_ids(ids: [u32]) -> str {
+    let s: str = "["
+    for i in 0u64..ids.len() {
+        if i > 0 { s.push(", ") }
+        s.push("${ids[i]}")
+    }
+    s.push("]")
+    s
+}

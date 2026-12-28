@@ -22,6 +22,7 @@
 #include <unistd.h>
 
 #include "metal_bridge.h"
+#include "bc_bridge_common.h"
 
 // ---------------------------------------------------------------------------------------------
 // Dynamic Vulkan loading
@@ -1056,14 +1057,7 @@ int32_t bc_buffer_copy(uint64_t dst, uint64_t doff, uint64_t src, uint64_t soff,
 }
 
 int32_t bc_disk_free(const uint8_t *path, size_t path_len, uint64_t *out_bytes) {
-    char p[4096];
-    if (path_len >= sizeof p) return bc_fail("path too long");
-    memcpy(p, path, path_len);
-    p[path_len] = 0;
-    struct statvfs v;
-    if (statvfs(p, &v) != 0) return bc_fail(strerror(errno));
-    *out_bytes = (uint64_t)v.f_bavail * (uint64_t)v.f_frsize;
-    return 0;
+    return bc_disk_free_shared(path, path_len, out_bytes);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1693,10 +1687,7 @@ int32_t bc_enc_u32s(uint64_t enc, uint32_t index, const uint32_t *src, size_t n)
 }
 int32_t bc_enc_threadgroup_mem(uint64_t enc, uint32_t index, uint64_t bytes) {
     bc_enc *e = bc_get(enc, BC_ENC);
-    if (bytes % 16 != 0) return bc_fail("threadgroup memory must be a multiple of 16");
-    if (!e || index != 0 || bytes > UINT32_MAX) return bc_fail("bad threadgroup memory binding");
-    e->shared_bytes = (uint32_t)bytes;
-    return 0;
+    return bc_enc_tgm_apply(e ? &e->shared_bytes : NULL, index, bytes);
 }
 
 static int32_t bc_record_barrier(bc_cb *c) {

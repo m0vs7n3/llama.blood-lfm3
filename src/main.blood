@@ -16,42 +16,19 @@ priv fn info(path: str) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails { GpuE
     let head = read_head_file(path)?
     if (gguf.get_str(head, "general.architecture") ?? "") == "lfm3" {
         let m = Lfm3Model.open(g, path)?
-        let text = m.info_text()
-        try { std.sys.Stdio.write_out(std.bytes.of_str(text))? } catch {
-            std.sys.IoError { .. } => fail GpuError { message: "cannot write to stdout" }
-        }
+        write_out(m.info_text())?
         return
     }
     let m = Model.open(g, path)?
-    let text = m.info_text()
-    try { std.sys.Stdio.write_out(std.bytes.of_str(text))? } catch {
-        std.sys.IoError { .. } => fail GpuError { message: "cannot write to stdout" }
-    }
+    write_out(m.info_text())?
 }
 
 /// Prints the token IDs of the UTF-8 text in `file`, BOS first if the model wants one, as a JSON array on one line.
 priv fn tokenize(model: str, file: str) needs { std.sys.Fs, std.sys.Stdio } fails { GpuError } {
     let tok = Tokenizer.from_file(model)?
-    let text = try { std.sys.Fs.read_text(file)? } catch {
-        std.sys.IoError { .. } => fail GpuError { message: "cannot read $file" },
-        std.Malformed { .. } => fail GpuError { message: "$file is not UTF-8" },
-    }
+    let text = read_text_file(file)?
     let ids = tok.encode(text, tok.add_bos)
-    let s: str = "["
-    for k in 0u64..ids.len() {
-        if k > 0 { s.push(", ") }
-        s.push("${ids[k]}")
-    }
-    s.push("]\n")
-    try { std.sys.Stdio.write_out(std.bytes.of_str(s))? } catch {
-        std.sys.IoError { .. } => fail GpuError { message: "cannot write to stdout" }
-    }
-}
-
-priv fn out(text: str) needs { std.sys.Stdio } fails { GpuError } {
-    try { std.sys.Stdio.write_out(std.bytes.of_str(text))? } catch {
-        std.sys.IoError { .. } => fail GpuError { message: "cannot write to stdout" }
-    }
+    write_out("${json_ids(ids)}\n")?
 }
 
 /// Nanoseconds as milliseconds with three decimals.
@@ -60,16 +37,6 @@ priv fn ms(ns: u64) -> str {
     let frac = us % 1000
     let pad = if frac < 10 { "00" } else if frac < 100 { "0" } else { "" }
     "${us / 1000}.$pad$frac"
-}
-
-priv fn json_ids(ids: [u32]) -> str {
-    let s: str = "["
-    for k in 0u64..ids.len() {
-        if k > 0 { s.push(", ") }
-        s.push("${ids[k]}")
-    }
-    s.push("]")
-    s
 }
 
 /// The sampling flags of `generate` and `agents`.
@@ -173,7 +140,7 @@ priv fn generate(a: GenArgs) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails {
     let m = Model.open(g, a.model)?
     let tok = Tokenizer.from_head(m.head)?
     tok.check_model(m.config.n_vocab)?
-    let text = if a.have_prompt { a.prompt.clone() } else { read_file(a.file)? }
+    let text = if a.have_prompt { a.prompt.clone() } else { read_text_file(a.file)? }
     let ids: Vec<u32> = []
     if a.chat {
         let style = chat_style_for(m.head, a.template)?
@@ -215,14 +182,14 @@ priv fn generate(a: GenArgs) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails {
         steps += 1
         if !a.ignore_eos && tok.is_eog(t) { break }
         generated.push(t)
-        if !a.json { out(dec.push(tok.token_bytes(t)))? }
+        if !a.json { write_out(dec.push(tok.token_bytes(t)))? }
         cur = t
     }
     let t2 = std.perf.now_ns()
     if a.json {
-        out("{\"prompt_ids\": ${json_ids(ids)}, \"tokens\": ${json_ids(generated)}, \"prefill_ms\": ${ms(t1 - t0)}, \"decode_ms\": ${ms(t2 - t1)}}\n")?
+        write_out("{\"prompt_ids\": ${json_ids(ids)}, \"tokens\": ${json_ids(generated)}, \"prefill_ms\": ${ms(t1 - t0)}, \"decode_ms\": ${ms(t2 - t1)}}\n")?
     } else {
-        out("${dec.finish()}\n")?
+        write_out("${dec.finish()}\n")?
     }
     std.sys.Stdio.eprintln("prompt $np tokens, prefill ${ms(t1 - t0)} ms, decode ${generated.len()} tokens in ${ms(t2 - t1)} ms, ${per_sec(steps, t2 - t1)} tok/s")
 }
@@ -270,13 +237,6 @@ priv fn generate_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fa
     generate(ga)?
 }
 
-priv fn read_file(file: str) -> str needs { std.sys.Fs } fails { GpuError } {
-    try { std.sys.Fs.read_text(file)? } catch {
-        std.sys.IoError { .. } => fail GpuError { message: "cannot read $file" },
-        std.Malformed { .. } => fail GpuError { message: "$file is not UTF-8" },
-    }
-}
-
 /// Exit code after Ctrl-C: 128 plus the number of SIGINT, as shells report it.
 priv const EXIT_INTERRUPTED: u8 = 130
 
@@ -286,8 +246,8 @@ priv fn agents(model: str, prefix_file: str, suffix_file: str, n: u32, ignore_eo
     let m = Model.open(g, model)?
     let tok = Tokenizer.from_head(m.head)?
     tok.check_model(m.config.n_vocab)?
-    let prefix = tok.encode(read_file(prefix_file)?, tok.add_bos)
-    let texts = parse_suffixes_json(read_file(suffix_file)?)?
+    let prefix = tok.encode(read_text_file(prefix_file)?, tok.add_bos)
+    let texts = parse_suffixes_json(read_text_file(suffix_file)?)?
     let sufs: Vec<Vec<u32>> = []
     for t in texts { sufs.push(tok.encode(t, false)) }
     if demo {
@@ -307,12 +267,12 @@ priv fn agents(model: str, prefix_file: str, suffix_file: str, n: u32, ignore_eo
             ts.push(json_ids(ag.generated[a]))
         }
         ts.push("]")
-        out("{\"prefix_len\": ${ag.prefix_len}, \"suffix_lens\": ${json_ids(lens)}, \"tokens\": $ts, \"prefill_ms\": ${ms(ag.prefill_ns)}, \"decode_ms\": ${ms(decode_ns)}, \"steps\": ${ag.steps}, \"step_ms\": ${ms(median_ns(ag.step_ns))}, \"step_gpu_ms\": ${ms(median_ns(ag.step_gpu_ns))}}\n")?
+        write_out("{\"prefix_len\": ${ag.prefix_len}, \"suffix_lens\": ${json_ids(lens)}, \"tokens\": $ts, \"prefill_ms\": ${ms(ag.prefill_ns)}, \"decode_ms\": ${ms(decode_ns)}, \"steps\": ${ag.steps}, \"step_ms\": ${ms(median_ns(ag.step_ns))}, \"step_gpu_ms\": ${ms(median_ns(ag.step_gpu_ns))}}\n")?
     } else {
         for a in 0u64..ag.generated.len() {
             let dec = Utf8Decoder.new()
             let text = dec.push(tok.decode(ag.generated[a]))
-            out("--- agent $a ---\n$text${dec.finish()}\n")?
+            write_out("--- agent $a ---\n$text${dec.finish()}\n")?
         }
     }
     0

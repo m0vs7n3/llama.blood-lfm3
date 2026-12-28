@@ -131,15 +131,6 @@ priv fn d1_trim_fixed(s: str) -> str {
     s[0..end].clone()
 }
 
-priv fn d1_exp_of(x: f64) -> i64 {
-    let ax = if x < 0.0 { -x } else { x }
-    let e: i64 = 0
-    let v = ax
-    while v >= 10.0 { v = v / 10.0; e += 1 }
-    while v > 0.0 && v < 1.0 { v = v * 10.0; e -= 1 }
-    e
-}
-
 // Python's f"{x:g}": six significant digits, fixed in [-4, 6), trailing zeros dropped.
 priv fn d1_g(x: f64) -> str {
     if x == 0.0 { return "0" }
@@ -2293,13 +2284,6 @@ pub fn d1_answers_json(qs: Vec<D1Question>, res: D1Result) -> str {
     s
 }
 
-priv fn d1_read_file(file: str) -> str needs { std.sys.Fs } fails { GpuError } {
-    try { std.sys.Fs.read_text(file)? } catch {
-        std.sys.IoError { .. } => fail GpuError { message: "cannot read $file" },
-        std.Malformed { .. } => fail GpuError { message: "$file is not UTF-8" },
-    }
-}
-
 /// CLI: `bcpp d1 MODEL --request FILE [--ctx N] [--set-size N] [--max-positions N]`.
 pub fn d1_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails { GpuError } {
     let usage = "usage: blood_cpp d1 MODEL --request FILE [--state TEXT | --state-file FILE] [--ctx N] [--set-size N] [--max-positions N]\n  Runs d1-2B decision inference in one packed forward pass per set and prints typed calibrated JSON answers."
@@ -2338,7 +2322,7 @@ pub fn d1_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails { G
     let state: std.json.Value = std.json.Value.Null
     let have_state = false
     let qs_v: std.json.Value = std.json.Value.Null
-    let text = d1_read_file(req_file)?
+    let text = read_text_file(req_file)?
     let v = try { std.json.Value.parse(text)? } catch {
         std.json.Bad { .. } => fail GpuError { message: "request $req_file is not valid JSON" },
     }
@@ -2350,7 +2334,7 @@ pub fn d1_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails { G
     let .Some(qv) = v.get_view("questions") else { fail GpuError { message: "request needs \"questions\"" } }
     qs_v = qv.to_owned()
     if have_state_arg || have_state_file {
-        if have_state_file { state_arg = d1_read_file(state_file)? }
+        if have_state_file { state_arg = read_text_file(state_file)? }
         state = std.json.Value.Str { value: state_arg }
         have_state = true
     }
@@ -2394,7 +2378,5 @@ pub fn d1_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails { G
     let gr = D1Graph.open(g, d.m, ctx)?
     let res = d1_answer_with(mut gr, d, tok, state, have_state, questions, set_size, max_positions, params)?
     let out = d1_answers_json(questions, res)
-    try { std.sys.Stdio.write_out(std.bytes.of_str("$out\n"))? } catch {
-        std.sys.IoError { .. } => fail GpuError { message: "cannot write to stdout" },
-    }
+    write_out("$out\n")?
 }

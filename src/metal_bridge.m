@@ -8,6 +8,7 @@
 #include <sys/statvfs.h>
 #include <unistd.h>
 #include "metal_bridge.h"
+#include "bc_bridge_common.h"
 
 static const char bc_msl[] = {
 #embed "kernels/common.metal"
@@ -106,13 +107,7 @@ int32_t bc_buffer_copy(uint64_t dst, uint64_t doff, uint64_t src, uint64_t soff,
     return 0;
 }
 int32_t bc_disk_free(const uint8_t *path, size_t path_len, uint64_t *out_bytes) {
-    char p[4096];
-    if (path_len >= sizeof p) return bc_fail("path too long");
-    memcpy(p, path, path_len); p[path_len] = 0;
-    struct statvfs v;
-    if (statvfs(p, &v) != 0) return bc_fail(strerror(errno));
-    *out_bytes = (uint64_t)v.f_bavail * (uint64_t)v.f_frsize;
-    return 0;
+    return bc_disk_free_shared(path, path_len, out_bytes);
 }
 int32_t bc_library_new(uint64_t dev, uint64_t *out_lib) {
     @autoreleasepool {
