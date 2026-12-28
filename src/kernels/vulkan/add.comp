@@ -7,67 +7,13 @@ layout(std430, set=0, binding=0) buffer B0 { uint w[]; } b0;
 layout(std430, set=0, binding=1) buffer B1 { uint w[]; } b1;
 layout(std430, set=0, binding=2) buffer B2 { uint w[]; } b2;
 
-uint ld32_b0(uint off) { uint q = off >> 2; uint sh = (off & 3u) * 8u; uint v = b0.w[q] >> sh; if (sh != 0u) v |= b0.w[q + 1u] << (32u - sh); return v; }
-uint ld16_b0(uint off) { return ld32_b0(off) & 0xFFFFu; }
-uint ld8_b0(uint off) { return ld32_b0(off) & 0xFFu; }
-float ldf_b0(uint off) { return uintBitsToFloat(ld32_b0(off)); }
-void st32_b0(uint off, uint v) {
-  uint q = off >> 2; uint sh = (off & 3u) * 8u;
-  if (sh == 0u) { b0.w[q] = v; }
-  else {
-    uint lo = b0.w[q] & ((1u << sh) - 1u);
-    b0.w[q] = lo | (v << sh);
-    b0.w[q + 1u] = (b0.w[q + 1u] & ~((1u << sh) - 1u)) | (v >> (32u - sh));
-  }
-}
-void st16_b0(uint off, uint v) {
-  uint q = off >> 2; uint sh = (off & 3u) * 8u;
-  uint mask = 0xFFFFu << sh;
-  b0.w[q] = (b0.w[q] & ~mask) | ((v & 0xFFFFu) << sh);
-}
-void stf_b0(uint off, float v) { st32_b0(off, floatBitsToUint(v)); }
+#include "inc/io_b0.inc"
 
 
-uint ld32_b1(uint off) { uint q = off >> 2; uint sh = (off & 3u) * 8u; uint v = b1.w[q] >> sh; if (sh != 0u) v |= b1.w[q + 1u] << (32u - sh); return v; }
-uint ld16_b1(uint off) { return ld32_b1(off) & 0xFFFFu; }
-uint ld8_b1(uint off) { return ld32_b1(off) & 0xFFu; }
-float ldf_b1(uint off) { return uintBitsToFloat(ld32_b1(off)); }
-void st32_b1(uint off, uint v) {
-  uint q = off >> 2; uint sh = (off & 3u) * 8u;
-  if (sh == 0u) { b1.w[q] = v; }
-  else {
-    uint lo = b1.w[q] & ((1u << sh) - 1u);
-    b1.w[q] = lo | (v << sh);
-    b1.w[q + 1u] = (b1.w[q + 1u] & ~((1u << sh) - 1u)) | (v >> (32u - sh));
-  }
-}
-void st16_b1(uint off, uint v) {
-  uint q = off >> 2; uint sh = (off & 3u) * 8u;
-  uint mask = 0xFFFFu << sh;
-  b1.w[q] = (b1.w[q] & ~mask) | ((v & 0xFFFFu) << sh);
-}
-void stf_b1(uint off, float v) { st32_b1(off, floatBitsToUint(v)); }
+#include "inc/io_b1.inc"
 
 
-uint ld32_b2(uint off) { uint q = off >> 2; uint sh = (off & 3u) * 8u; uint v = b2.w[q] >> sh; if (sh != 0u) v |= b2.w[q + 1u] << (32u - sh); return v; }
-uint ld16_b2(uint off) { return ld32_b2(off) & 0xFFFFu; }
-uint ld8_b2(uint off) { return ld32_b2(off) & 0xFFu; }
-float ldf_b2(uint off) { return uintBitsToFloat(ld32_b2(off)); }
-void st32_b2(uint off, uint v) {
-  uint q = off >> 2; uint sh = (off & 3u) * 8u;
-  if (sh == 0u) { b2.w[q] = v; }
-  else {
-    uint lo = b2.w[q] & ((1u << sh) - 1u);
-    b2.w[q] = lo | (v << sh);
-    b2.w[q + 1u] = (b2.w[q + 1u] & ~((1u << sh) - 1u)) | (v >> (32u - sh));
-  }
-}
-void st16_b2(uint off, uint v) {
-  uint q = off >> 2; uint sh = (off & 3u) * 8u;
-  uint mask = 0xFFFFu << sh;
-  b2.w[q] = (b2.w[q] & ~mask) | ((v & 0xFFFFu) << sh);
-}
-void stf_b2(uint off, float v) { st32_b2(off, floatBitsToUint(v)); }
+#include "inc/io_b2.inc"
 
 void main() {
   uint i = gl_GlobalInvocationID.x;

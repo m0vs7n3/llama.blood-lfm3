@@ -32,14 +32,37 @@ if [ ${#files[@]} -eq 0 ]; then
   exit 1
 fi
 
+# Expand recursive `#include "..."` directives (paths relative to this directory)
+# into a temporary copy; the compilers then see a single self-contained source.
+expand_includes() {
+  local file="$1" line inc
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      '#include "'*'"')
+        inc="${line#\#include \"}"
+        inc="${inc%\"}"
+        if [ ! -f "$inc" ]; then
+          echo "error: $file: missing include $inc" >&2
+          exit 1
+        fi
+        expand_includes "$inc"
+        ;;
+      *) printf '%s\n' "$line" ;;
+    esac
+  done < "$file"
+}
+
+mkdir -p "$tmp/src"
 names=()
 for f in "${files[@]}"; do
   name="${f%.comp}"
   spv="$tmp/$name.spv"
+  src="$tmp/src/$name.comp"
+  expand_includes "$f" > "$src"
   if [ "$compiler" = glslangValidator ]; then
-    glslangValidator -V --target-env vulkan1.1 "$f" -o "$spv" >/dev/null
+    glslangValidator -V --target-env vulkan1.1 "$src" -o "$spv" >/dev/null
   else
-    glslc -c --target-env=vulkan1.1 "$f" -o "$spv"
+    glslc -c --target-env=vulkan1.1 "$src" -o "$spv"
   fi
   # Reject malformed SPIR-V when the validator is available.
   if command -v spirv-val >/dev/null 2>&1; then

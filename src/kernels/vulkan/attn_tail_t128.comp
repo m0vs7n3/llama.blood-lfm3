@@ -11,130 +11,22 @@ layout(std430, set=0, binding=3) buffer B3 { uint w[]; } b3;
 layout(std430, set=0, binding=4) buffer B4 { uint w[]; } b4;
 layout(std430, set=0, binding=6) buffer B6 { uint w[]; } b6;
 
-uint ld32_b0(uint off) { uint q = off >> 2; uint sh = (off & 3u) * 8u; uint v = b0.w[q] >> sh; if (sh != 0u) v |= b0.w[q + 1u] << (32u - sh); return v; }
-uint ld16_b0(uint off) { return ld32_b0(off) & 0xFFFFu; }
-uint ld8_b0(uint off) { return ld32_b0(off) & 0xFFu; }
-float ldf_b0(uint off) { return uintBitsToFloat(ld32_b0(off)); }
-void st32_b0(uint off, uint v) {
-  uint q = off >> 2; uint sh = (off & 3u) * 8u;
-  if (sh == 0u) { b0.w[q] = v; }
-  else {
-    uint lo = b0.w[q] & ((1u << sh) - 1u);
-    b0.w[q] = lo | (v << sh);
-    b0.w[q + 1u] = (b0.w[q + 1u] & ~((1u << sh) - 1u)) | (v >> (32u - sh));
-  }
-}
-void st16_b0(uint off, uint v) {
-  uint q = off >> 2; uint sh = (off & 3u) * 8u;
-  uint mask = 0xFFFFu << sh;
-  b0.w[q] = (b0.w[q] & ~mask) | ((v & 0xFFFFu) << sh);
-}
-void stf_b0(uint off, float v) { st32_b0(off, floatBitsToUint(v)); }
+#include "inc/io_b0.inc"
 
 
-uint ld32_b1(uint off) { uint q = off >> 2; uint sh = (off & 3u) * 8u; uint v = b1.w[q] >> sh; if (sh != 0u) v |= b1.w[q + 1u] << (32u - sh); return v; }
-uint ld16_b1(uint off) { return ld32_b1(off) & 0xFFFFu; }
-uint ld8_b1(uint off) { return ld32_b1(off) & 0xFFu; }
-float ldf_b1(uint off) { return uintBitsToFloat(ld32_b1(off)); }
-void st32_b1(uint off, uint v) {
-  uint q = off >> 2; uint sh = (off & 3u) * 8u;
-  if (sh == 0u) { b1.w[q] = v; }
-  else {
-    uint lo = b1.w[q] & ((1u << sh) - 1u);
-    b1.w[q] = lo | (v << sh);
-    b1.w[q + 1u] = (b1.w[q + 1u] & ~((1u << sh) - 1u)) | (v >> (32u - sh));
-  }
-}
-void st16_b1(uint off, uint v) {
-  uint q = off >> 2; uint sh = (off & 3u) * 8u;
-  uint mask = 0xFFFFu << sh;
-  b1.w[q] = (b1.w[q] & ~mask) | ((v & 0xFFFFu) << sh);
-}
-void stf_b1(uint off, float v) { st32_b1(off, floatBitsToUint(v)); }
+#include "inc/io_b1.inc"
 
 
-uint ld32_b2(uint off) { uint q = off >> 2; uint sh = (off & 3u) * 8u; uint v = b2.w[q] >> sh; if (sh != 0u) v |= b2.w[q + 1u] << (32u - sh); return v; }
-uint ld16_b2(uint off) { return ld32_b2(off) & 0xFFFFu; }
-uint ld8_b2(uint off) { return ld32_b2(off) & 0xFFu; }
-float ldf_b2(uint off) { return uintBitsToFloat(ld32_b2(off)); }
-void st32_b2(uint off, uint v) {
-  uint q = off >> 2; uint sh = (off & 3u) * 8u;
-  if (sh == 0u) { b2.w[q] = v; }
-  else {
-    uint lo = b2.w[q] & ((1u << sh) - 1u);
-    b2.w[q] = lo | (v << sh);
-    b2.w[q + 1u] = (b2.w[q + 1u] & ~((1u << sh) - 1u)) | (v >> (32u - sh));
-  }
-}
-void st16_b2(uint off, uint v) {
-  uint q = off >> 2; uint sh = (off & 3u) * 8u;
-  uint mask = 0xFFFFu << sh;
-  b2.w[q] = (b2.w[q] & ~mask) | ((v & 0xFFFFu) << sh);
-}
-void stf_b2(uint off, float v) { st32_b2(off, floatBitsToUint(v)); }
+#include "inc/io_b2.inc"
 
 
-uint ld32_b3(uint off) { uint q = off >> 2; uint sh = (off & 3u) * 8u; uint v = b3.w[q] >> sh; if (sh != 0u) v |= b3.w[q + 1u] << (32u - sh); return v; }
-uint ld16_b3(uint off) { return ld32_b3(off) & 0xFFFFu; }
-uint ld8_b3(uint off) { return ld32_b3(off) & 0xFFu; }
-float ldf_b3(uint off) { return uintBitsToFloat(ld32_b3(off)); }
-void st32_b3(uint off, uint v) {
-  uint q = off >> 2; uint sh = (off & 3u) * 8u;
-  if (sh == 0u) { b3.w[q] = v; }
-  else {
-    uint lo = b3.w[q] & ((1u << sh) - 1u);
-    b3.w[q] = lo | (v << sh);
-    b3.w[q + 1u] = (b3.w[q + 1u] & ~((1u << sh) - 1u)) | (v >> (32u - sh));
-  }
-}
-void st16_b3(uint off, uint v) {
-  uint q = off >> 2; uint sh = (off & 3u) * 8u;
-  uint mask = 0xFFFFu << sh;
-  b3.w[q] = (b3.w[q] & ~mask) | ((v & 0xFFFFu) << sh);
-}
-void stf_b3(uint off, float v) { st32_b3(off, floatBitsToUint(v)); }
+#include "inc/io_b3.inc"
 
 
-uint ld32_b4(uint off) { uint q = off >> 2; uint sh = (off & 3u) * 8u; uint v = b4.w[q] >> sh; if (sh != 0u) v |= b4.w[q + 1u] << (32u - sh); return v; }
-uint ld16_b4(uint off) { return ld32_b4(off) & 0xFFFFu; }
-uint ld8_b4(uint off) { return ld32_b4(off) & 0xFFu; }
-float ldf_b4(uint off) { return uintBitsToFloat(ld32_b4(off)); }
-void st32_b4(uint off, uint v) {
-  uint q = off >> 2; uint sh = (off & 3u) * 8u;
-  if (sh == 0u) { b4.w[q] = v; }
-  else {
-    uint lo = b4.w[q] & ((1u << sh) - 1u);
-    b4.w[q] = lo | (v << sh);
-    b4.w[q + 1u] = (b4.w[q + 1u] & ~((1u << sh) - 1u)) | (v >> (32u - sh));
-  }
-}
-void st16_b4(uint off, uint v) {
-  uint q = off >> 2; uint sh = (off & 3u) * 8u;
-  uint mask = 0xFFFFu << sh;
-  b4.w[q] = (b4.w[q] & ~mask) | ((v & 0xFFFFu) << sh);
-}
-void stf_b4(uint off, float v) { st32_b4(off, floatBitsToUint(v)); }
+#include "inc/io_b4.inc"
 
 
-uint ld32_b6(uint off) { uint q = off >> 2; uint sh = (off & 3u) * 8u; uint v = b6.w[q] >> sh; if (sh != 0u) v |= b6.w[q + 1u] << (32u - sh); return v; }
-uint ld16_b6(uint off) { return ld32_b6(off) & 0xFFFFu; }
-uint ld8_b6(uint off) { return ld32_b6(off) & 0xFFu; }
-float ldf_b6(uint off) { return uintBitsToFloat(ld32_b6(off)); }
-void st32_b6(uint off, uint v) {
-  uint q = off >> 2; uint sh = (off & 3u) * 8u;
-  if (sh == 0u) { b6.w[q] = v; }
-  else {
-    uint lo = b6.w[q] & ((1u << sh) - 1u);
-    b6.w[q] = lo | (v << sh);
-    b6.w[q + 1u] = (b6.w[q + 1u] & ~((1u << sh) - 1u)) | (v >> (32u - sh));
-  }
-}
-void st16_b6(uint off, uint v) {
-  uint q = off >> 2; uint sh = (off & 3u) * 8u;
-  uint mask = 0xFFFFu << sh;
-  b6.w[q] = (b6.w[q] & ~mask) | ((v & 0xFFFFu) << sh);
-}
-void stf_b6(uint off, float v) { st32_b6(off, floatBitsToUint(v)); }
+#include "inc/io_b6.inc"
 
 shared float qs[16 * 128];
 shared float ws[128 * 16];
