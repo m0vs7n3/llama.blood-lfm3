@@ -54,7 +54,7 @@ Anonymous):
 
 | Run | Peak RSS | Peak anonymous |
 |---|---:|---:|
-| `d1-2B` decision request (93 tok, `--ctx 4096`) | **1138 MiB** | **49 MiB** |
+| `d1-2B` decision request (93 tok, `--ctx 4096`) | **1139 MiB** | **49 MiB** |
 | `LFM3-1.7B` `Hello` n=8, ctx 4096 | **1224 MiB** | **50 MiB** |
 | `LFM3-1.7B-Cyber` `Hello` n=8, ctx 4096 | **1223 MiB** | **49 MiB** |
 | `LFM3-1.7B` longctx 4,081 tokens, ctx 4096 | **1224 MiB** | — |

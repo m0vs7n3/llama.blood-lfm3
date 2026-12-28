@@ -94,7 +94,7 @@ file-backed and reclaimable):
 
 | Run | Peak RSS |
 |---|---:|
-| LFM3-2B d1-2B decision request (93 tokens) | **1,138 MiB** |
+| LFM3-2B d1-2B decision request (93 tokens) | **1,139 MiB** |
 | LFM3-1.7B official / Cyber, ctx 4096 | **1,224 MiB** / **1,223 MiB** |
 | LFM3-1.7B, `--ctx 32768` | 1,561 MiB (FP16 KV) → **1,373 MiB** (`--kv-q8`) |
 

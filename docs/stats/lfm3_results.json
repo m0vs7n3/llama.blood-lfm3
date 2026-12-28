@@ -49,15 +49,15 @@
       "baseline_peak_rss_mib": 1907.2,
       "baseline_wall_s": 0.78,
       "blood_peak_rss_mib": 1138.6,
-      "blood_peak_rss_mib_rounded": 1138,
+      "blood_peak_rss_mib_rounded": 1139,
       "blood_peak_anon_mib": 50.0,
-      "blood_wall_s": 0.70
+      "blood_wall_s": 0.7
     },
-    "provenance": "HANDOFF.md LFM3-Lite/final gate logs (2026-12-26) and bench/results/{baseline,blood}_d1_decision.json; README.md and docs/LFM3.md quote these runs"
+    "provenance": "Local gate runs (2026-12-26), consolidated here; raw logs are not committed. Oracles are committed under tests/oracle/; README.md and docs/LFM3.md quote these runs."
   },
   "memory_mib": {
     "d1_peak_rss": 1138.6,
-    "d1_peak_rss_rounded": 1138,
+    "d1_peak_rss_rounded": 1139,
     "d1_peak_anon": 49.4,
     "d1_peak_anon_rounded": 49,
     "d1_baseline_peak_rss": 1907.2,

@@ -39,20 +39,32 @@ exceptions are listed here. Every entry has a reason, owner and expiry.
 - expiry: 2027-06-30
 - rule: over_loc_budget
 
-## src/kernels/vulkan/**
-- reason: Structural GLSL per-unit preamble/layout and include-helper repetition after inc/*.inc dedupe; kernel bodies share boilerplate layout/bindings, not algorithm logic.
+## src/kernels/vulkan/add.comp
+- reason: Structural GLSL per-unit preamble/layout repetition after inc/*.inc dedupe; kernel body shares bindings boilerplate, not algorithm logic.
 - owner: m0vs7n3
 - expiry: 2027-06-30
 - rule: repeated_block
 
-## src/kernels/matmul_dec.metal
-- reason: Repeated Metal kernel parameter lists for the r8/r1/r16 decode variants are structural ABI declarations, not duplicated logic.
+## src/kernels/vulkan/add_rms_norm.comp
+- reason: Structural GLSL per-unit preamble/layout repetition after inc/*.inc dedupe; kernel body shares bindings boilerplate, not algorithm logic.
 - owner: m0vs7n3
 - expiry: 2027-06-30
 - rule: repeated_block
 
-## src/kernels/matmul_pre.metal
-- reason: Repeated vector-store lines write decoded quant rows in the three prefill decoders; structural vectorization boilerplate.
+## src/kernels/vulkan/d1_logits.comp
+- reason: Structural GLSL per-unit preamble/layout repetition after inc/*.inc dedupe; kernel body shares bindings boilerplate, not algorithm logic.
+- owner: m0vs7n3
+- expiry: 2027-06-30
+- rule: repeated_block
+
+## src/kernels/vulkan/lfm3_ffn_gu_q4_K_r1.comp
+- reason: Structural GLSL per-unit preamble/layout repetition after inc/*.inc dedupe; kernel body shares bindings boilerplate, not algorithm logic.
+- owner: m0vs7n3
+- expiry: 2027-06-30
+- rule: repeated_block
+
+## src/kernels/vulkan/mul_mm_dec_q4_K_r1.comp
+- reason: Structural GLSL per-unit preamble/layout repetition after inc/*.inc dedupe; kernel body shares bindings boilerplate, not algorithm logic.
 - owner: m0vs7n3
 - expiry: 2027-06-30
 - rule: repeated_block
