@@ -207,8 +207,8 @@ test "the least recently used file goes first and the disk reserve stops saves" 
     provide { bcpp.GpuSys, std.sys.Host } {
         let tmp = std.test.TempDir.with_prefix("lbkv")?
         defer std.test.TempDir.close_quiet(move tmp)
-        let dir = tmp.join("cache")?
         let g = bcpp.Gpu.open()?
+        let dir = tmp.join("cache")?
         let m = bcpp.Model.open(g, KM1)?
         let toks = ids(800, 0)
         let a = bcpp.Graph.open(g, m, 1024, 8, 1)?

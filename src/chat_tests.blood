@@ -16,12 +16,16 @@ priv fn count_id(ids: [u32], id: u32) -> u64 {
     n
 }
 
+priv fn push_marker(mut tok: Tokenizer, name: str) {
+    let id = tok.vocab.len().to_u32()
+    tok.vocab.push(std.bytes.of_str(name))
+    tok.special.push(id)
+}
+
 /// The Llama 3 vocabulary plus the ChatML and Gemma markers as extra control tokens.
 priv fn with_markers(mut tok: Tokenizer) {
     for name in ["<|im_start|>", "<|im_end|>", "<start_of_turn>", "<end_of_turn>"] {
-        let id = tok.vocab.len().to_u32()
-        tok.vocab.push(std.bytes.of_str(name))
-        tok.special.push(id)
+        push_marker(mut tok, name)
     }
 }
 
@@ -134,9 +138,7 @@ test "gemma chat matches the fixed text" {
 priv fn with_tool_markers(mut tok: Tokenizer) {
     with_markers(mut tok)
     for name in ["<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"] {
-        let id = tok.vocab.len().to_u32()
-        tok.vocab.push(std.bytes.of_str(name))
-        tok.special.push(id)
+        push_marker(mut tok, name)
     }
 }
 

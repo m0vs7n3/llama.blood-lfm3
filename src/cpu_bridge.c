@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include "metal_bridge.h"
+#include "bc_bridge_common.h"
 
 #pragma STDC FP_CONTRACT OFF
 
@@ -1885,26 +1886,7 @@ int32_t bc_cb_commit(uint64_t cb, uint64_t enc) {
     return 0;
 }
 
-int32_t bc_cb_begin_persist(uint64_t queue, uint64_t *out_cb, uint64_t *out_enc) {
-    (void)queue; (void)out_cb; (void)out_enc;
-    return bc_fail("persistent command buffers are Vulkan-only");
-}
-int32_t bc_cb_end_record(uint64_t cb, uint64_t enc) {
-    (void)cb; (void)enc;
-    return bc_fail("persistent command buffers are Vulkan-only");
-}
-int32_t bc_cb_replay(uint64_t cb) {
-    (void)cb;
-    return bc_fail("persistent command buffers are Vulkan-only");
-}
-int32_t bc_cb_wait_keep(uint64_t cb, uint64_t *t0, uint64_t *t1) {
-    (void)cb; (void)t0; (void)t1;
-    return bc_fail("persistent command buffers are Vulkan-only");
-}
-int32_t bc_cb_drop(uint64_t cb) {
-    (void)cb;
-    return bc_fail("persistent command buffers are Vulkan-only");
-}
+BC_IMPL_PERSIST_STUBS
 int32_t bc_cb_wait(uint64_t cb, uint64_t *out_gpu_start_ns, uint64_t *out_gpu_end_ns) {
     bc_clear_error();
     bc_cb *c = bc_get(cb, BC_CB);
@@ -1920,7 +1902,8 @@ int32_t bc_cb_wait(uint64_t cb, uint64_t *out_gpu_start_ns, uint64_t *out_gpu_en
 void bc_release(uint64_t h) {
     if (!h) return;
     void *p = (void *)(uintptr_t)h;
-    switch (*(uint32_t *)p) {
+    const uint32_t kind = *(const uint32_t *)p;
+    switch (kind) {
         case BC_DEV: bc_dev_unref(p); return;
         case BC_QUEUE: bc_queue_unref(p); return;
         case BC_BUF: bc_buf_unref(p); return;

@@ -35,7 +35,7 @@ import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
-from lfm3_common import env_with_libs, find_llama_server, read_eos_ids  # noqa: E402
+from lfm3_common import env_with_libs, find_llama_server, read_eos_ids, wait_health  # noqa: E402
 
 PORT_DEFAULT = 18094
 
@@ -126,19 +126,9 @@ def generate_live_oracle(model, port, server_override, timeout):
     srv = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     out = {}
     try:
-        deadline = time.time() + 120
-        while True:
-            if srv.poll() is not None:
-                raise RuntimeError(f"llama-server exited {srv.returncode} before becoming ready")
-            try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as r:
-                    if r.status == 200:
-                        break
-            except Exception:
-                pass
-            if time.time() > deadline:
-                raise RuntimeError(f"llama-server not ready on port {port} within 120s")
-            time.sleep(0.3)
+        wait_health(port, srv, 120, 0.3,
+                    "llama-server exited {rc} before becoming ready",
+                    f"llama-server not ready on port {port} within 120s")
         for name, case in CASES.items():
             body = {"messages": case["messages"]}
             if case["tools"] is not None:

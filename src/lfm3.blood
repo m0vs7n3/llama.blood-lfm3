@@ -319,7 +319,7 @@ pub struct Lfm3Meta {
 pub fn Lfm3Model.open(g: Gpu, path: str) -> Lfm3Model needs { GpuSys } fails { GpuError } {
     let file_len: u64 = 0
     let buf = g.map_file(path, mut file_len)?
-    let head = lfm3_read_head(buf, file_len)?
+    let head = read_head(buf, file_len)?
     let meta = parse_lfm3_meta(head, file_len)?
     Lfm3Model {
         config: meta.config,
@@ -362,21 +362,6 @@ pub fn Lfm3Model.info_text(m: Lfm3Model) -> str {
         if count > 0 { s.push("type $ty count $count\n") }
     }
     s
-}
-
-priv fn lfm3_read_head(buf: Buf, file_len: u64) -> Vec<u8> needs { GpuSys } fails { GpuError } {
-    let n = if file_len < 16_777_216u64 { file_len } else { 16_777_216u64 }
-    while true {
-        let head: Vec<u8> = std.Vec.filled(n, 0u8)
-        buf.read(0, mut head)?
-        let info = gguf.inspect(head, file_len)
-        if info.status == gguf.Status.NeedMoreBytes && n < file_len {
-            n = if n * 2 < file_len { n * 2 } else { file_len }
-            continue
-        }
-        return head
-    }
-    fail GpuError { message: "unreachable" }
 }
 
 /// Hybrid graph for one sequence: global KV grows to `max_ctx`, SWA layers use 256-token rings,

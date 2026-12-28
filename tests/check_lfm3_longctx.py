@@ -39,7 +39,7 @@ import urllib.request
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SHARED = os.path.join(ROOT, "tests", "prompts", "shared_3072.txt")
 sys.path.insert(0, os.path.join(ROOT, "tests"))
-from lfm3_common import env_with_libs, find_llama_server, read_eos_ids  # noqa: E402
+from lfm3_common import env_with_libs, find_llama_server, read_eos_ids, wait_health  # noqa: E402
 
 
 def run_cmd(cmd, timeout, sample_proc=False):
@@ -144,19 +144,9 @@ def oracle_tokens(model, prompt_path, ctx, n, port, server_override, timeout):
            "-c", str(ctx), "-t", "4", "--no-warmup", "--no-webui"]
     srv = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        deadline = time.time() + 150
-        while True:
-            if srv.poll() is not None:
-                raise RuntimeError(f"llama-server exited {srv.returncode} before ready")
-            try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as r:
-                    if r.status == 200:
-                        break
-            except Exception:
-                pass
-            if time.time() > deadline:
-                raise RuntimeError("llama-server not ready within 150s")
-            time.sleep(0.3)
+        wait_health(port, srv, 150, 0.3,
+                    "llama-server exited {rc} before ready",
+                    "llama-server not ready within 150s")
         body = {
             "prompt": prompt, "n_predict": n, "temperature": 0.0, "top_k": 1,
             "top_p": 1.0, "min_p": 0.0, "typical_p": 1.0, "repeat_penalty": 1.0,

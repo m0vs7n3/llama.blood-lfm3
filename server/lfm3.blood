@@ -389,6 +389,19 @@ priv fn lf_emit(mut r: Reply, evs: Vec<Ev>) {
     for ev in evs { r.event(ev) }
 }
 
+priv fn lf_stream_evs(mut en: Lfm3Engine, i: u64, evs: Vec<Ev>) {
+    for ev in evs {
+        match ev {
+            .Text(s) => {
+                let sevs = en.gens[i].stream.push(s)
+                lf_emit(mut en.gens[i].reply, sevs)
+            }
+            .Call { .. } => {}
+            .Think(_) => {}
+        }
+    }
+}
+
 priv fn lf_common_prefix(a: [u32], b: [u32]) -> u64 {
     let n = std.num.min(a.len(), b.len())
     let i: u64 = 0
@@ -526,16 +539,7 @@ priv fn Lfm3Engine.accept_token(mut en: Lfm3Engine, i: u64, t: u32) {
     en.gens[i].count += 1
     if en.gens[i].reply.stream {
         let evs = en.gens[i].filter.push(piece)
-        for ev in evs {
-            match ev {
-                .Text(s) => {
-                    let sevs = en.gens[i].stream.push(s)
-                    lf_emit(mut en.gens[i].reply, sevs)
-                }
-                .Call { .. } => {}
-                .Think(_) => {}
-            }
-        }
+        lf_stream_evs(mut en, i, evs)
     } else {
         en.gens[i].raw.push(piece)
     }
@@ -546,28 +550,10 @@ priv fn Lfm3Engine.finish(mut en: Lfm3Engine, i: u64, why: Finish) {
         let tail = en.gens[i].dec.finish()
         if !tail.is_empty() {
             let evs = en.gens[i].filter.push(tail)
-            for ev in evs {
-                match ev {
-                    .Text(s) => {
-                        let sevs = en.gens[i].stream.push(s)
-                        lf_emit(mut en.gens[i].reply, sevs)
-                    }
-                    .Call { .. } => {}
-                .Think(_) => {}
-                }
-            }
+            lf_stream_evs(mut en, i, evs)
         }
         let rest = en.gens[i].filter.finish()
-        for ev in rest {
-            match ev {
-                .Text(s) => {
-                    let sevs = en.gens[i].stream.push(s)
-                    lf_emit(mut en.gens[i].reply, sevs)
-                }
-                .Call { .. } => {}
-                .Think(_) => {}
-            }
-        }
+        lf_stream_evs(mut en, i, rest)
         let fin = en.gens[i].stream.finish()
         lf_emit(mut en.gens[i].reply, fin)
         let final_why: Finish = if en.gens[i].filter.hit is .Some(s) { Finish.StopString(s.clone()) } else { why.clone() }

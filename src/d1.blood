@@ -630,6 +630,18 @@ priv fn d1_single_id(tok: Tokenizer, raw: str) -> Option<u32> {
     .None
 }
 
+priv fn d1_yes_no(tok: Tokenizer) -> (Vec<u32>, Vec<u32>) {
+    let yes: Vec<u32> = []
+    for raw in ["yes", "Yes", "YES"] {
+        if d1_single_id(tok, raw) is .Some(id) && !yes.contains(id) { yes.push(id) }
+    }
+    let no: Vec<u32> = []
+    for raw in ["no", "No", "NO"] {
+        if d1_single_id(tok, raw) is .Some(id) && !no.contains(id) { no.push(id) }
+    }
+    (yes, no)
+}
+
 priv fn d1_fallback_pool() -> Vec<str> {
     let out: Vec<str> = []
     for i in 0u32..26u32 { out.push(d1_letter(i)) }
@@ -972,14 +984,7 @@ pub fn d1_question_groups(tok: Tokenizer, q: D1Question) -> D1GroupTable {
     let offsets: Vec<u32> = [0u32]
     match q.kind {
         .Noul => {
-            let yes: Vec<u32> = []
-            for raw in ["yes", "Yes", "YES"] {
-                if d1_single_id(tok, raw) is .Some(id) && !yes.contains(id) { yes.push(id) }
-            }
-            let no: Vec<u32> = []
-            for raw in ["no", "No", "NO"] {
-                if d1_single_id(tok, raw) is .Some(id) && !no.contains(id) { no.push(id) }
-            }
+            let (yes, no) = d1_yes_no(tok)
             for id in yes { tokens.push(id) }
             offsets.push(tokens.len().to_u32())
             for id in no { tokens.push(id) }
@@ -994,14 +999,7 @@ pub fn d1_question_groups(tok: Tokenizer, q: D1Question) -> D1GroupTable {
         }
         .Choice => {
             if q.multiple {
-                let yes: Vec<u32> = []
-                for raw in ["yes", "Yes", "YES"] {
-                    if d1_single_id(tok, raw) is .Some(id) && !yes.contains(id) { yes.push(id) }
-                }
-                let no: Vec<u32> = []
-                for raw in ["no", "No", "NO"] {
-                    if d1_single_id(tok, raw) is .Some(id) && !no.contains(id) { no.push(id) }
-                }
+                let (yes, no) = d1_yes_no(tok)
                 for _k in q.keys {
                     for id in yes { tokens.push(id) }
                     offsets.push(tokens.len().to_u32())
@@ -1027,14 +1025,7 @@ pub fn d1_question_groups(tok: Tokenizer, q: D1Question) -> D1GroupTable {
             let numbers = d1_edge_numbers_ok(tok)
             let edge = d1_edge_groups(tok, numbers)
             let blocks = if q.kind == D1Kind.Box { 1u32 } else { q.max_blocks }
-            let yes: Vec<u32> = []
-            for raw in ["yes", "Yes", "YES"] {
-                if d1_single_id(tok, raw) is .Some(id) && !yes.contains(id) { yes.push(id) }
-            }
-            let no: Vec<u32> = []
-            for raw in ["no", "No", "NO"] {
-                if d1_single_id(tok, raw) is .Some(id) && !no.contains(id) { no.push(id) }
-            }
+            let (yes, no) = d1_yes_no(tok)
             for _b in 0u32..blocks {
                 for id in yes { tokens.push(id) }
                 offsets.push(tokens.len().to_u32())
@@ -2312,9 +2303,13 @@ pub fn d1_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails { G
                 set_size = std.num.parse_u64(v) catch { _ => fail GpuError { message: "--set-size wants a whole number, got $v" } }
             } else if f == "--max-positions" {
                 max_positions = std.num.parse_u64(v) catch { _ => fail GpuError { message: "--max-positions wants a whole number, got $v" } }
-            } else { fail GpuError { message: usage } }
+            } else {
+                fail GpuError { message: usage }
+            }
             i += 1
-        } else { fail GpuError { message: usage } }
+        } else {
+            fail GpuError { message: usage }
+        }
         i += 1
     }
     if set_size == 0 || max_positions == 0 { fail GpuError { message: "set size and max positions must be positive" } }

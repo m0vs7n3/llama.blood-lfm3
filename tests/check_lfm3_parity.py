@@ -41,6 +41,9 @@ import time
 import urllib.error
 import urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from lfm3_common import wait_health  # noqa: E402
+
 PROMPTS = [
     "Hello",
     "The capital of France is",
@@ -252,19 +255,9 @@ def generate_oracle(model, port, n, ctx, server_override=None):
     print(f"oracle: starting llama-server on 127.0.0.1:{port} ({os.path.basename(model)})")
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        deadline = time.time() + 120
-        while True:
-            if proc.poll() is not None:
-                raise RuntimeError(f"llama-server exited {proc.returncode} before becoming ready")
-            try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as r:
-                    if r.status == 200:
-                        break
-            except Exception:
-                pass
-            if time.time() > deadline:
-                raise RuntimeError(f"llama-server did not become ready on port {port} within 120s")
-            time.sleep(0.2)
+        wait_health(port, proc, 120, 0.2,
+                    "llama-server exited {rc} before becoming ready",
+                    f"llama-server did not become ready on port {port} within 120s")
         entries = []
         for prompt in PROMPTS:
             body = {

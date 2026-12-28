@@ -154,26 +154,7 @@ int32_t bc_residency_new(uint64_t dev, uint64_t queue, const uint64_t *bufs, siz
         return 0;
     }
 }
-int32_t bc_cb_begin_persist(uint64_t queue, uint64_t *out_cb, uint64_t *out_enc) {
-    (void)queue; (void)out_cb; (void)out_enc;
-    return bc_fail("persistent command buffers are Vulkan-only");
-}
-int32_t bc_cb_end_record(uint64_t cb, uint64_t enc) {
-    (void)cb; (void)enc;
-    return bc_fail("persistent command buffers are Vulkan-only");
-}
-int32_t bc_cb_replay(uint64_t cb) {
-    (void)cb;
-    return bc_fail("persistent command buffers are Vulkan-only");
-}
-int32_t bc_cb_wait_keep(uint64_t cb, uint64_t *t0, uint64_t *t1) {
-    (void)cb; (void)t0; (void)t1;
-    return bc_fail("persistent command buffers are Vulkan-only");
-}
-int32_t bc_cb_drop(uint64_t cb) {
-    (void)cb;
-    return bc_fail("persistent command buffers are Vulkan-only");
-}
+BC_IMPL_PERSIST_STUBS
 int32_t bc_cb_begin(uint64_t queue, uint64_t *out_cb, uint64_t *out_enc) {
     @autoreleasepool {
         id<MTLCommandBuffer> cb = [BC_OBJ(id<MTLCommandQueue>, queue) commandBufferWithUnretainedReferences];

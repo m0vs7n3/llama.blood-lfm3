@@ -25,3 +25,14 @@ static inline int32_t bc_enc_tgm_apply(uint32_t *shared_bytes, uint32_t index, u
     *shared_bytes = (uint32_t)bytes;
     return 0;
 }
+
+static inline int32_t bc_persist_unsupported(void) {
+    return bc_fail("persistent command buffers are Vulkan-only");
+}
+
+#define BC_IMPL_PERSIST_STUBS \
+int32_t bc_cb_begin_persist(uint64_t queue, uint64_t *out_cb, uint64_t *out_enc) { (void)queue; (void)out_cb; (void)out_enc; return bc_persist_unsupported(); } \
+int32_t bc_cb_end_record(uint64_t cb, uint64_t enc) { (void)cb; (void)enc; return bc_persist_unsupported(); } \
+int32_t bc_cb_replay(uint64_t cb) { (void)cb; return bc_persist_unsupported(); } \
+int32_t bc_cb_wait_keep(uint64_t cb, uint64_t *t0, uint64_t *t1) { (void)cb; (void)t0; (void)t1; return bc_persist_unsupported(); } \
+int32_t bc_cb_drop(uint64_t cb) { (void)cb; return bc_persist_unsupported(); }

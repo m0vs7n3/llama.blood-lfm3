@@ -300,6 +300,16 @@ struct bc_enc {
     bc_slot slots[BC_SLOTS];
 };
 
+static void bc_cb_free_pools(bc_dev *d, bc_cb *c) {
+    for (bc_ds_pool *pl = c->pools; pl; ) {
+        bc_ds_pool *nx = pl->next;
+        d->vk.DestroyDescriptorPool(d->dev, pl->pool, NULL);
+        free(pl);
+        pl = nx;
+    }
+    c->pools = NULL;
+}
+
 static void *bc_get(uint64_t h, uint32_t kind) {
     void *p = (void *)(uintptr_t)h;
     return p && *(uint32_t *)p == kind ? p : NULL;
@@ -1885,12 +1895,7 @@ int32_t bc_cb_wait(uint64_t cb, uint64_t *t0, uint64_t *t1) {
     if (t1) *t1 = c->end_ns > c->start_ns ? c->end_ns : c->start_ns + 1;
     // Destroy the command buffer's Vulkan resources, then the handle itself.
     if (c->submitted && r != VK_SUCCESS) d->vk.DeviceWaitIdle(d->dev);
-    for (bc_ds_pool *pl = c->pools; pl; ) {
-        bc_ds_pool *nx = pl->next;
-        d->vk.DestroyDescriptorPool(d->dev, pl->pool, NULL);
-        free(pl);
-        pl = nx;
-    }
+    bc_cb_free_pools(d, c);
     if (c->fence) d->vk.DestroyFence(d->dev, c->fence, NULL);
     if (c->cmd) d->vk.FreeCommandBuffers(d->dev, c->cmd_pool, 1, &c->cmd);
     if (c->cmd_pool) d->vk.DestroyCommandPool(d->dev, c->cmd_pool, NULL);
@@ -1970,12 +1975,7 @@ int32_t bc_cb_drop(uint64_t cb) {
     if (!c) return bc_fail("drop without a command buffer");
     bc_dev *d = c->dev;
     if (c->submitted) d->vk.WaitForFences(d->dev, 1, &c->fence, VK_TRUE, UINT64_MAX);
-    for (bc_ds_pool *pl = c->pools; pl; ) {
-        bc_ds_pool *nx = pl->next;
-        d->vk.DestroyDescriptorPool(d->dev, pl->pool, NULL);
-        free(pl);
-        pl = nx;
-    }
+    bc_cb_free_pools(d, c);
     if (c->qpool) d->vk.DestroyQueryPool(d->dev, c->qpool, NULL);
     free(c->qres);
     free(c->qlabel);
@@ -2029,12 +2029,7 @@ void bc_release(uint64_t h) {
             bc_cb *c = p;
             bc_dev *d = c->dev;
             if (c->submitted) d->vk.DeviceWaitIdle(d->dev);
-            for (bc_ds_pool *pl = c->pools; pl; ) {
-                bc_ds_pool *nx = pl->next;
-                d->vk.DestroyDescriptorPool(d->dev, pl->pool, NULL);
-                free(pl);
-                pl = nx;
-            }
+            bc_cb_free_pools(d, c);
             if (c->fence) d->vk.DestroyFence(d->dev, c->fence, NULL);
             if (c->cmd) d->vk.FreeCommandBuffers(d->dev, c->cmd_pool, 1, &c->cmd);
             if (c->cmd_pool) d->vk.DestroyCommandPool(d->dev, c->cmd_pool, NULL);

@@ -20,6 +20,9 @@ import tempfile
 import time
 import urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from lfm3_common import wait_ready  # noqa: E402
+
 SERVER = "bench/baseline/llama-b13707/llama-server"
 DATE = "26 Jul 2024"
 
@@ -46,16 +49,8 @@ def post(port, path, body):
 def start_server(model, port, extra):
     srv = subprocess.Popen([SERVER, "-m", model, "-ngl", "99", "-c", "2048", "-np", "1", "--port", str(port)] + extra,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    for _ in range(200):
-        try:
-            urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1)
-            return srv
-        except Exception:
-            if srv.poll() is not None:
-                break
-            time.sleep(0.3)
-    srv.terminate()
-    raise RuntimeError("llama-server did not start")
+    wait_ready(port, srv, 200)
+    return srv
 
 
 def messages(chat):
