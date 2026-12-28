@@ -1,0 +1,1 @@
+{"state":"The server logs show disk usage rising from 40% to 61% over three days. The cleanup job is scheduled for Friday.","questions":{"risk":{"type":"choice","instructions":"What is the main risk to flag?","criteria":{"disk":"disk is filling","cpu":"cpu is overloaded","net":"network is down"}},"urgent":{"type":"noul","instructions":"Is this urgent?"}}}

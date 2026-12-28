@@ -1,0 +1,322 @@
+[
+ {
+  "prompt": "Hello",
+  "tokens": [
+   11,
+   229,
+   25,
+   22,
+   229,
+   26,
+   22,
+   229,
+   27,
+   22
+  ],
+  "content": "# 1. 2. 3."
+ },
+ {
+  "prompt": "The capital of France is",
+  "tokens": [
+   4741,
+   22,
+   440,
+   5205,
+   302,
+   11097,
+   355,
+   11818,
+   22,
+   440
+  ],
+  "content": " Paris. The capital of Spain is Madrid. The"
+ },
+ {
+  "prompt": "Write a haiku about rain.",
+  "tokens": [
+   3103,
+   41,
+   34,
+   440,
+   11622,
+   355,
+   6542,
+   20,
+   278,
+   7624
+  ],
+  "content": "  \nA: The sky is blue, the rain"
+ },
+ {
+  "prompt": "def add(a, b):",
+  "tokens": [
+   1288,
+   267,
+   1510,
+   293,
+   1128,
+   91901,
+   13291,
+   20,
+   293,
+   2770
+  ],
+  "content": " return a + b def subtract(a, b):"
+ },
+ {
+  "prompt": "2 + 2 =",
+  "tokens": [
+   229,
+   27,
+   22,
+   229,
+   26,
+   22,
+   229,
+   26,
+   22,
+   229
+  ],
+  "content": " 3. 2. 2. "
+ },
+ {
+  "prompt": "List three prime numbers:",
+  "tokens": [
+   229,
+   26,
+   20,
+   229,
+   27,
+   20,
+   229,
+   29,
+   318,
+   2992
+  ],
+  "content": " 2, 3, 5.\nWhat"
+ },
+ {
+  "prompt": "The chemical symbol for gold is",
+  "tokens": [
+   10383,
+   22,
+   440,
+   21868,
+   1579,
+   302,
+   6201,
+   355,
+   229,
+   4238
+  ],
+  "content": " Au. The atomic number of gold is 79"
+ },
+ {
+  "prompt": "In JSON, return {\"ok\": true}.",
+  "tokens": [
+   3103,
+   360,
+   1288,
+   36579,
+   562,
+   6380,
+   4330,
+   604,
+   25797,
+   124900
+  ],
+  "content": "  \n    return {\"ok\": false}\n```"
+ },
+ {
+  "prompt": "Translate 'good morning' to French:",
+  "tokens": [
+   3103,
+   41,
+   34,
+   9649,
+   12642,
+   444,
+   47644,
+   3103,
+   42,
+   34
+  ],
+  "content": "  \nA: Bonjour le matin  \nB:"
+ },
+ {
+  "prompt": "What is the largest planet in the solar system?",
+  "tokens": [
+   3103,
+   63508,
+   34,
+   3103,
+   41,
+   34,
+   4986,
+   3103,
+   42,
+   34
+  ],
+  "content": "  \nChoices:  \nA: Earth  \nB:"
+ },
+ {
+  "prompt": "A binary search runs in O(",
+  "tokens": [
+   25,
+   17,
+   893,
+   22,
+   440,
+   17611,
+   5009,
+   10829,
+   355,
+   405
+  ],
+  "content": "1) time. The binary search algorithm is as"
+ },
+ {
+  "prompt": "#include <stdio.h>\nint main() {",
+  "tokens": [
+   1006,
+   723,
+   20,
+   495,
+   20,
+   442,
+   35,
+   95495,
+   1827,
+   29294
+  ],
+  "content": " int i, j, k; printf(\"Enter"
+ },
+ {
+  "prompt": "The quick brown fox jumps over the",
+  "tokens": [
+   45698,
+   4448,
+   318,
+   597,
+   4104,
+   10299,
+   35886,
+   56085,
+   890,
+   278
+  ],
+  "content": " lazy dog.\nThe quick brown fox jumps over the"
+ },
+ {
+  "prompt": "Explain why the sky is blue in one sentence:",
+  "tokens": [
+   3103,
+   41,
+   22,
+   440,
+   11622,
+   355,
+   6542,
+   1428,
+   278,
+   4478
+  ],
+  "content": "  \nA. The sky is blue because the sun"
+ },
+ {
+  "prompt": "SQL: SELECT * FROM users WHERE",
+  "tokens": [
+   2708,
+   3540,
+   229,
+   1163,
+   473,
+   40346,
+   767,
+   29274,
+   13763,
+   47717
+  ],
+  "content": " age > 30;\nSELECT * FROM orders WHERE"
+ },
+ {
+  "prompt": "1, 1, 2, 3, 5, 8,",
+  "tokens": [
+   229,
+   1031,
+   20,
+   229,
+   1696,
+   20,
+   229,
+   2432,
+   20,
+   229
+  ],
+  "content": " 13, 21, 34, "
+ },
+ {
+  "prompt": "The boiling point of water at sea level is",
+  "tokens": [
+   229,
+   1595,
+   8653,
+   22,
+   440,
+   41725,
+   4979,
+   302,
+   25136,
+   1773
+  ],
+  "content": " 100\u00b0C. The latent heat of vaporization"
+ },
+ {
+  "prompt": "Write a bash command to list files:",
+  "tokens": [
+   3570,
+   3941,
+   640,
+   84,
+   72,
+   3246,
+   355,
+   278,
+   6159,
+   302
+  ],
+  "content": " `ls -l` What is the output of"
+ },
+ {
+  "prompt": "Rust: fn main() {",
+  "tokens": [
+   2443,
+   5095,
+   2552,
+   550,
+   229,
+   24,
+   35,
+   1657,
+   2552,
+   927
+  ],
+  "content": " let mut x = 0; while x <"
+ },
+ {
+  "prompt": "If all cats are mammals and some mammals fly, then",
+  "tokens": [
+   928,
+   15121,
+   10228,
+   22,
+   969,
+   355,
+   267,
+   20214,
+   116602,
+   2037
+  ],
+  "content": " some cats fly. This is a logical fallacy known"
+ }
+]

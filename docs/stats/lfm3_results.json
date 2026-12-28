@@ -1,0 +1,87 @@
+{
+  "schema": 1,
+  "hardware": "Apple M5, Vulkan compute, Q4_K_M models (1.10 GB)",
+  "source": "Consolidated from bench/results/*.json, README.md, docs/LFM3.md and the local HANDOFF.md LFM3-Lite/final gate logs (2026-12-26).",
+  "parity": {
+    "official_fp16": "20/20",
+    "cyber_fp16": "20/20",
+    "official_kv_q8": "20/20",
+    "cyber_kv_q8": "17/20",
+    "prompts": 20,
+    "n": 10,
+    "ctx": 512,
+    "oracles": [
+      "tests/oracle/oracle_official_g10.json",
+      "tests/oracle/oracle_cyber_g10.json"
+    ],
+    "provenance": "HANDOFF.md LFM3-Lite and final goal-protocol gates; llama.cpp greedy oracles recorded 2026-12-26, copied from HANDOFF/oracle_*_g10.json"
+  },
+  "bench_shared_3072": {
+    "official_prefill_ms_median": 6783,
+    "official_decode_ms_median": 321,
+    "official_prefill_tok_s_median": 485.33,
+    "official_decode_tok_s_median": 99.69,
+    "cyber_prefill_ms_median": 6784,
+    "cyber_decode_ms_median": 323,
+    "cyber_prefill_tok_s_median": 485.26,
+    "cyber_decode_tok_s_median": 99.07,
+    "provenance": "bench/results/blood_{official,cyber}_shared_3072.json"
+  },
+  "measured_runs": {
+    "hello_n8": {
+      "prefill_ms": 10,
+      "decode_ms": 74,
+      "decode_tok_s": 108,
+      "peak_rss_mib": 1224
+    },
+    "prompt_4081_n8": {
+      "prefill_ms": 8704,
+      "prefill_tok_s": 469,
+      "decode_ms": 74,
+      "peak_rss_mib": 1224
+    },
+    "prompt_40977_ctx49152_n2": {
+      "prefill_s": 151.2,
+      "prefill_tok_s": 271,
+      "peak_rss_mib": 1750
+    },
+    "d1_decision_93tok": {
+      "baseline_peak_rss_mib": 1907.2,
+      "baseline_wall_s": 0.78,
+      "blood_peak_rss_mib": 1138.6,
+      "blood_peak_rss_mib_rounded": 1138,
+      "blood_peak_anon_mib": 50.0,
+      "blood_wall_s": 0.70
+    },
+    "provenance": "HANDOFF.md LFM3-Lite/final gate logs (2026-12-26) and bench/results/{baseline,blood}_d1_decision.json; README.md and docs/LFM3.md quote these runs"
+  },
+  "memory_mib": {
+    "d1_peak_rss": 1138.6,
+    "d1_peak_rss_rounded": 1138,
+    "d1_peak_anon": 49.4,
+    "d1_peak_anon_rounded": 49,
+    "d1_baseline_peak_rss": 1907.2,
+    "d1_baseline_peak_rss_rounded": 1907,
+    "d1_blood_peak_rss_rounded": 1139,
+    "official_hello_n8_peak_rss": 1224.4,
+    "official_hello_n8_peak_rss_rounded": 1224,
+    "official_hello_n8_peak_anon": 50.1,
+    "official_anon_rounded": 50,
+    "cyber_hello_n8_peak_rss": 1222.8,
+    "cyber_hello_n8_peak_rss_rounded": 1223,
+    "cyber_hello_n8_peak_anon": 48.5,
+    "cyber_anon_rounded": 49,
+    "longctx_4081_peak_rss": 1220.9,
+    "longctx_4081_peak_rss_rounded": 1224,
+    "ctx32768_fp16_peak_rss": 1560.8,
+    "ctx32768_fp16_peak_rss_rounded": 1561,
+    "ctx32768_kv_q8_peak_rss": 1372.9,
+    "ctx32768_kv_q8_peak_rss_rounded": 1373,
+    "ctx49152_40977_peak_rss": 1750.2,
+    "ctx49152_40977_peak_rss_rounded": 1750,
+    "ctx49152_peak_anon": 47.8,
+    "ctx49152_peak_anon_rounded": 48,
+    "ctx49152_kv_mb": 609,
+    "provenance": "HANDOFF.md LFM3-Lite section (VmHWM + smaps_rollup Anonymous, single process under flock)"
+  }
+}

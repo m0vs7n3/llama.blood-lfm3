@@ -1,0 +1,1 @@
+{"answers": {"urgency": {"type": "score", "score": 0.0, "confidence": 0.9372462038131606, "probabilities": {"0": 0.9372462038131606, "1": 0.05228812360450266, "2": 0.00724885435057704, "3": 0.0032168182317597535}, "legend": {"0": "none", "1": "low", "2": "medium", "3": "high"}}}, "usage": {"input_tokens": 62, "output_tokens": 0}}

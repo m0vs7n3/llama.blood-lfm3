@@ -1,0 +1,1 @@
+{"answers": {"pct": {"type": "number", "number": 61, "span": [28, 31], "found": 0.9307019506098548, "text": "61%", "unit": "%"}, "est": {"type": "number", "number": 34.645669291338585, "interval": [21.25984251968504, 46.45669291338583], "unit": "percent"}}, "usage": {"input_tokens": 115, "output_tokens": 0}}

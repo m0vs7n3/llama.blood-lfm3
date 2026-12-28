@@ -1,7 +1,10 @@
 # LFM3 (LiquidAI) in llama.blood
 
 This tree adds native LFM3 support to `blood.cpp`: the 1.7B text models and the 2B
-decision model, on Vulkan (Linux) and the existing CPU/Metal/CUDA bridges.
+decision model. LFM3 and d1 inference run on the Vulkan (Linux) backend; the upstream
+CPU/Metal/CUDA bridges remain for generic Llama/Qwen, and the CPU bridge lacks the
+`lfm3_attn_q4` kernel LFM3 requires (d1 has a temporary CPU-bridge package-swap path).
+See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the full support matrix.
 
 ## Models
 
@@ -124,12 +127,17 @@ prefix_cache_tokens`.
 blood check
 blood test src -k lfm3 -k d1 --release      # 15/15
 blood test server -k "LFM3" --release       # 7/7
-python3 tests/check_lfm3_parity.py MODEL BIN [--oracle oracle.json]
+python3 tests/check_lfm3_parity.py MODEL BIN --oracle tests/oracle/oracle_official_g10.json
 python3 tests/check_lfm3_chat_oracle.py CYBER_MODEL BIN
 python3 tests/check_lfm3_template_crosscheck.py MODEL BIN
 python3 tests/check_lfm3_replay.py MODEL BIN
 python3 tests/check_lfm3_longctx.py MODEL BIN --ctx 4096 --n 8 --port 18095
+bash tests/check_lfm3_smoke.sh MODEL
 ```
 
-See [`README.md`](../README.md) and [`THIRD_PARTY.md`](../THIRD_PARTY.md) for credits and
-third-party licenses.
+Saved official and Cyber greedy parity oracles are in `tests/oracle/`; d1 request
+fixtures and expected answers are in `tests/fixtures/d1/`. Measured benchmark, memory
+and parity values are consolidated in [`stats/lfm3_results.json`](stats/lfm3_results.json).
+
+See [`README.md`](../README.md), [`ARCHITECTURE.md`](ARCHITECTURE.md) and
+[`THIRD_PARTY.md`](../THIRD_PARTY.md) for credits and third-party licenses.

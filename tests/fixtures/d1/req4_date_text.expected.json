@@ -1,0 +1,1 @@
+{"answers": {"when": {"type": "date", "date": null, "span": [33, 51], "found": 0.9726715747050544, "text": "Friday, 2026-12-25"}, "host": {"type": "text", "text": "atlas-07", "span": [72, 80], "found": 0.9988656087454333}}, "usage": {"input_tokens": 95, "output_tokens": 0}}

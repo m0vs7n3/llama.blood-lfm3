@@ -26,9 +26,11 @@ scheduler and tests remain in the tree; all new LFM3 code lives in `src/lfm3*.bl
   `reasoning_content` / `thinking` blocks, shared-prefix cache across requests
   (token-identical to a fresh prefill), and a `/health` endpoint with architecture, ctx,
   KV bytes and prefix-cache counters.
-- **Built-in verification.** Greedy parity against llama.cpp, template cross-check against
-  BloodLFM, Cyber chat/tool oracle, long-context oracle, replay determinism, and small
-  GLSL tests.
+- **Built-in verification.** Greedy parity against saved llama.cpp oracles
+  (`tests/oracle/`), template cross-check against BloodLFM, Cyber chat/tool oracle,
+  long-context oracle, replay determinism, d1 fixture requests/answers
+  (`tests/fixtures/d1/`) and small GLSL tests. Measured numbers and provenance are in
+  [`docs/stats/lfm3_results.json`](docs/stats/lfm3_results.json).
 
 ## Models
 
@@ -158,7 +160,11 @@ python3 tests/check_lfm3_longctx.py MODEL ./bcpp --ctx 4096 --n 8
 ```
 
 The parity script checks greedy tokens against a saved llama.cpp oracle, or records one
-with a local `llama-server` (`LLAMA_SERVER` / on `PATH`).
+with a local `llama-server` (`LLAMA_SERVER` / on `PATH`). Saved official/Cyber oracles
+live in `tests/oracle/`; `bash tests/check_lfm3_smoke.sh MODEL` is the standalone CLI
+smoke check (selfcheck, tokenize, `lfm3 --json`). d1 request fixtures and expected
+answers are under `tests/fixtures/d1/`. See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
+for layout, backend support and large-file justifications.
 
 ## Repository layout
 
@@ -173,6 +179,10 @@ server/                              HTTP server (OpenAI/Anthropic routes, engin
 bench/                               benchmark harness and baseline measurements
 tests/                               Python oracle/parity/long-context/replay checks
 docs/LFM3.md                         LFM3 architecture, memory, build, server, benchmarks
+docs/ARCHITECTURE.md                 layout, support matrix, evidence and large-file notes
+docs/stats/lfm3_results.json         benchmark, memory and parity evidence summary
+tests/oracle/                        saved llama.cpp greedy parity oracles
+tests/fixtures/d1/                   d1 request fixtures with expected answers
 ```
 
 ## Known limits

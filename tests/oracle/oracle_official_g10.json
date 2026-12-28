@@ -1,0 +1,322 @@
+[
+ {
+  "prompt": "Hello",
+  "tokens": [
+   355,
+   267,
+   3927,
+   2213,
+   3455,
+   2325,
+   395,
+   4351,
+   267,
+   3547
+  ],
+  "content": " is a popular open source project that provides a simple"
+ },
+ {
+  "prompt": "The capital of France is",
+  "tokens": [
+   4741,
+   20,
+   309,
+   278,
+   5205,
+   302,
+   3888,
+   355,
+   18943,
+   22
+  ],
+  "content": " Paris, and the capital of Japan is Tokyo."
+ },
+ {
+  "prompt": "Write a haiku about rain.",
+  "tokens": [
+   64019,
+   2083,
+   1094,
+   310,
+   5272,
+   267,
+   2706,
+   24418,
+   836,
+   7624
+  ],
+  "content": " \n\nWe need to write a haiku about rain"
+ },
+ {
+  "prompt": "def add(a, b):",
+  "tokens": [
+   1288,
+   267,
+   1510,
+   293,
+   1128,
+   91901,
+   13291,
+   20,
+   293,
+   2770
+  ],
+  "content": " return a + b def subtract(a, b):"
+ },
+ {
+  "prompt": "2 + 2 =",
+  "tokens": [
+   229,
+   27,
+   22,
+   29,
+   22,
+   29,
+   22,
+   29,
+   22,
+   29
+  ],
+  "content": " 3.5.5.5.5"
+ },
+ {
+  "prompt": "List three prime numbers:",
+  "tokens": [
+   229,
+   26,
+   20,
+   229,
+   27,
+   20,
+   229,
+   29,
+   20,
+   229
+  ],
+  "content": " 2, 3, 5, "
+ },
+ {
+  "prompt": "The chemical symbol for gold is",
+  "tokens": [
+   10383,
+   22,
+   440,
+   5136,
+   6130,
+   374,
+   1382,
+   355,
+   403,
+   26
+  ],
+  "content": " Au. The chemical symbol for water is H2"
+ },
+ {
+  "prompt": "In JSON, return {\"ok\": true}.",
+  "tokens": [
+   440,
+   16200,
+   1252,
+   513,
+   2456,
+   1022,
+   4666,
+   2803,
+   6666,
+   278
+  ],
+  "content": " The assistant should not include any extra text beyond the"
+ },
+ {
+  "prompt": "Translate 'good morning' to French:",
+  "tokens": [
+   951,
+   3516,
+   12642,
+   22353,
+   6977,
+   22157,
+   951,
+   24945,
+   13866,
+   15
+  ],
+  "content": " 'bonjour'.\nTranslate 'good evening'"
+ },
+ {
+  "prompt": "What is the largest planet in the solar system?",
+  "tokens": [
+   1712,
+   1196,
+   19102,
+   437,
+   912,
+   296,
+   278,
+   6609,
+   1177,
+   39
+  ],
+  "content": " How many planets are there in the solar system?"
+ },
+ {
+  "prompt": "A binary search runs in O(",
+  "tokens": [
+   25,
+   17,
+   893,
+   22,
+   334,
+   9998,
+   5009,
+   10295,
+   296,
+   480
+  ],
+  "content": "1) time. A linear search runs in O"
+ },
+ {
+  "prompt": "#include <stdio.h>\nint main() {",
+  "tokens": [
+   95495,
+   1827,
+   35808,
+   20,
+   2781,
+   49383,
+   86,
+   43548,
+   1288,
+   229
+  ],
+  "content": " printf(\"Hello, World!\\n\"); return "
+ },
+ {
+  "prompt": "The quick brown fox jumps over the",
+  "tokens": [
+   45698,
+   35886,
+   22,
+   440,
+   4104,
+   10299,
+   35886,
+   56085,
+   890,
+   278
+  ],
+  "content": " lazy fox. The quick brown fox jumps over the"
+ },
+ {
+  "prompt": "Explain why the sky is blue in one sentence:",
+  "tokens": [
+   440,
+   11622,
+   7204,
+   6542,
+   1428,
+   302,
+   11881,
+   50390,
+   30181,
+   20
+  ],
+  "content": " The sky appears blue because of Rayleigh scattering,"
+ },
+ {
+  "prompt": "SQL: SELECT * FROM users WHERE",
+  "tokens": [
+   3446,
+   550,
+   229,
+   25,
+   35,
+   97338,
+   767,
+   29274,
+   6538,
+   47717
+  ],
+  "content": " id = 1; SELECT * FROM users WHERE"
+ },
+ {
+  "prompt": "1, 1, 2, 3, 5, 8,",
+  "tokens": [
+   229,
+   1031,
+   20,
+   229,
+   1696,
+   20,
+   229,
+   2432,
+   20,
+   229
+  ],
+  "content": " 13, 21, 34, "
+ },
+ {
+  "prompt": "The boiling point of water at sea level is",
+  "tokens": [
+   229,
+   1595,
+   8653,
+   22,
+   440,
+   35582,
+   1628,
+   302,
+   1382,
+   462
+  ],
+  "content": " 100\u00b0C. The boiling point of water at"
+ },
+ {
+  "prompt": "Write a bash command to list files:",
+  "tokens": [
+   3570,
+   64997,
+   72,
+   309,
+   3570,
+   64997,
+   49060,
+   8,
+   2083,
+   1094
+  ],
+  "content": " `bash` and `bash`.\n\nWe need"
+ },
+ {
+  "prompt": "Rust: fn main() {",
+  "tokens": [
+   695,
+   695,
+   695,
+   695,
+   695,
+   695,
+   695,
+   695,
+   695,
+   695
+  ],
+  "content": " { { { { { { { { { {"
+ },
+ {
+  "prompt": "If all cats are mammals and some mammals fly, then",
+  "tokens": [
+   912,
+   355,
+   462,
+   3152,
+   734,
+   31685,
+   395,
+   26952,
+   22,
+   1681
+  ],
+  "content": " there is at least one mammal that flies. If"
+ }
+]

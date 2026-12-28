@@ -1,0 +1,1 @@
+{"state":"Disk usage rose from 40% to 61% over three days; the cleanup job runs Friday.","questions":{"pct":{"type":"number","instructions":"What is the current disk usage percentage?"},"est":{"type":"number","instructions":"Estimate disk usage percent","range":[0,100],"unit":"percent"}}}

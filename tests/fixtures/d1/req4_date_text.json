@@ -1,0 +1,1 @@
+{"state":"The cleanup job is scheduled for Friday, 2026-12-25. The server name is atlas-07.","questions":{"when":{"type":"date","instructions":"When is the cleanup scheduled?"},"host":{"type":"text","instructions":"What is the server name?"}}}

@@ -34,7 +34,9 @@ __pycache__/
 gate0/data/
 gate0/out/
 verify-output/
-tests/fixtures/
+tests/fixtures/*
+!tests/fixtures/d1/
+!tests/fixtures/d1/**
 
 # Local working notes
 HANDOFF*
