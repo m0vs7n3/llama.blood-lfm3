@@ -1,0 +1,62 @@
+{
+  "schema": 1,
+  "repo": "llama.blood-lfm3",
+  "provenance": {
+    "method": "git-tracked hand-written source lines: .blood .c .h .cpp .hpp .m .mm .metal .cu .cuh .comp .inc .glsl .py .sh plus Makefile/CMakeLists.txt; excludes generated/vendored/assets/results/models/docs reference trees",
+    "w0_commit": "b037f29",
+    "final_source_commit": "d5a8c47",
+    "measured_on": "2026-12-28",
+    "w0_loc": 41452,
+    "target_reduction_pct": 15,
+    "inc_template_loc": 1301
+  },
+  "loc": {
+    "w0": 41452,
+    "final": 32410,
+    "saved": 9042,
+    "saved_pct": 21.81,
+    "target_15pct_loc": 35234,
+    "below_target_loc": 2824,
+    "files_w0": 179,
+    "files_final": 203
+  },
+  "docs": {
+    "readme_lines_w0": 200,
+    "readme_lines_final": 210,
+    "markdown_lines_w0": 2048,
+    "markdown_lines_final": 2258,
+    "doc_dup_lines_w0": 1,
+    "doc_dup_paras_w0": 0,
+    "doc_dup_lines_final": 2,
+    "doc_dup_paras_final": 0,
+    "comment_loc_pct_w0": 3.6,
+    "comment_loc_pct_final": 4.7
+  },
+  "duplication": {
+    "dup_function_groups_w0": 64,
+    "dup_function_raw_lines_w0": 3377,
+    "dup_function_groups_final": 22,
+    "dup_function_raw_lines_final": 88,
+    "repeated_windows_w0": 898,
+    "upper_dup_lines_w0": 39830,
+    "repeated_windows_final": 80,
+    "upper_dup_lines_final": 1165,
+    "dead_private_symbols_w0": 2,
+    "dead_private_symbols_final": 0
+  },
+  "largest_files_loc": [
+    {"path": "src/d1.blood", "w0": 2400, "final": 2377},
+    {"path": "src/vulkan_bridge.c", "w0": 2060, "final": 2046},
+    {"path": "src/cpu_bridge.c", "w0": 1933, "final": 1916},
+    {"path": "src/lfm3.blood", "w0": 1465, "final": 1416},
+    {"path": "server/lfm3.blood", "w0": 706, "final": 692}
+  ],
+  "test_counts": {
+    "blood_unit_lfm3_d1": "15/15",
+    "server_lfm3": "7/7",
+    "parity_official_fp16": "20/20",
+    "parity_cyber_fp16": "20/20",
+    "parity_official_kv_q8": "20/20",
+    "parity_cyber_kv_q8": "17/20"
+  }
+}
