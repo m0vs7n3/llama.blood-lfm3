@@ -15,13 +15,7 @@ int s8i(uint b) {
   return (v ^ 128) - 128;
 }
 // 32-bit load at an even byte offset (q6_K blocks are 210 bytes, so rows/blocks are 2-byte aligned).
-uint ld32e(uint off) {
-  uint q = off >> 2;
-  uint sh = (off & 2u) * 8u;
-  uint v = b0.w[q] >> sh;
-  if (sh != 0u) v |= b0.w[q + 1u] << 16u;
-  return v;
-}
+#include "inc/ld32e_b0.inc"
 
 void main() {
   uint lane = gl_SubgroupInvocationID;
