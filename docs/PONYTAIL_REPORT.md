@@ -27,8 +27,8 @@
 
 | Metric | W0 | Final |
 |---|---:|---:|
-| Hand-written LOC | 41,452 LOC | 32,410 LOC |
-| Hand-written LOC incl. scanner (204 files, final tree) | 41,452 LOC | 33,011 LOC (20.36% saved — PASS) |
+| Hand-written LOC | 41,452 LOC | 32,412 LOC |
+| Hand-written LOC incl. scanner (204 files, final tree) | 41,452 LOC | 33,013 LOC (20.36% saved — PASS) |
 | Source files | 179 | 203 |
 | README lines | 200 lines | 210 lines |
 | All Markdown lines | 2,048 lines | 2,536 lines |
@@ -38,9 +38,9 @@
 | Documentation duplicate lines / paragraphs | 1 / 0 | 2 / 0 |
 | Comment/LOC ratio | 3.6 percent | 4.7 percent |
 
-Saved 9,042 LOC (21.81% of baseline), 2,824 LOC below the target. Status:
+Saved 9,040 LOC (21.81% of baseline), 2,822 LOC below the target. Status:
 **PASS**. Including the mandated 601-LOC audit scanner, the final tree is
-33,011 LOC (20.36% saved), still 2,223 LOC below target — **PASS**.
+33,013 LOC (20.36% saved), still 2,221 LOC below target — **PASS**.
 
 Verification evidence retained: 15/15 Blood unit tests (`lfm3`/`d1`), 7/7 LFM3
 server tests, and greedy parity 20/20 for official LFM3-1.7B FP16, 20/20 for

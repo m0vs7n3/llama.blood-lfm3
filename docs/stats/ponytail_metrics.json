@@ -14,18 +14,18 @@
   },
   "loc": {
     "w0": 41452,
-    "final": 32410,
-    "saved": 9042,
+    "final": 32412,
+    "saved": 9040,
     "saved_pct": 21.81,
     "target_15pct_loc": 35234,
-    "below_target_loc": 2824,
+    "below_target_loc": 2822,
     "files_w0": 179,
     "files_final": 203,
-    "final_including_scanner_loc": 33011,
+    "final_including_scanner_loc": 33013,
     "files_final_including_scanner": 204,
-    "saved_including_scanner_loc": 8441,
+    "saved_including_scanner_loc": 8439,
     "saved_including_scanner_pct": 20.36,
-    "below_target_loc_including_scanner": 2223
+    "below_target_loc_including_scanner": 2221
   },
   "docs": {
     "readme_lines_w0": 200,
