@@ -72,4 +72,6 @@ they are kept whole to avoid cross-module namespace/FFI churn:
   import/fallback, command-buffer encoding, and kernel contract table in one
   translation unit.
 - `src/cpu_bridge.c` — scalar reference implementations of every generic/d1/LFM3
-  bridge kernel plus ABI lifecycle, used for CPU parity builds.
+  bridge kernel plus ABI lifecycle, used for CPU parity builds. Its per-kernel
+  dispatch/ABI brace patterns are structural; `docs/BULLSHIT_ALLOW.md` records the
+  justified exceptions for these files and for shader/kernel boilerplate.
