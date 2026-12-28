@@ -1,0 +1,82 @@
+# Verification — llama.blood LFM3 (Vulkan)
+
+Independent W3 verification of `polish/A` commit `0de17a5` on Linux/aarch64 with Blood `0.0.22`
+and the Vulkan compute bridge, 2026-12-28 UTC (current branch HEAD `2c516fa` adds the
+prefix-cache payload-size fix `78be03a`; server e2e was re-run on that HEAD as noted below).
+Full Vulkan support is provided for LFM3-1.7B, LFM3-1.7B-Cyber and the d1-2B decision model;
+the Metal/CUDA/CPU bridges and upstream llama paths remain in the tree. Model weights are not
+bundled (LFM Open License v1.0).
+
+## Inputs / provenance
+
+- Official LFM3-1.7B Q4_K_M: 1,099,627,808 B, SHA-256 `3793e1e6…c93c4`.
+- LFM3-1.7B-Cyber Q4_K_M: 1,099,632,896 B, SHA-256 `78aa685d…ddf54`.
+- d1-2B Q4_K_M: 1,099,636,928 B, SHA-256 `cffbc507…7220a`.
+- Oracle JSONs committed at `tests/oracle/oracle_official_g10.json` (`d381b389…776`) and
+  `tests/oracle/oracle_cyber_g10.json` (`ae643b3c…b01`): 20 prompts x n=10, greedy llama.cpp
+  reference; copied from local-only `HANDOFF/` originals before commit.
+- d1 request fixtures committed at `tests/fixtures/d1/req1_choice_noul.json`,
+  `req2_score.json`, `req3_number.json`, `req4_date_text.json` (README in that directory).
+
+## Build, static checks, scanner
+
+Clean clone at `0de17a5`; no local artifacts; `git status --short` clean after all runs.
+- `bash tools/build_vulkan.sh` (69 kernels) and `blood check`: PASS.
+- `blood build bcpp.main --release -o bcpp` and `llama_blood_server.main -o llama-blood-server`: PASS.
+- `python3 tools/bullshit_scan.py --self-test`: `self-test OK (22 fixture findings)`.
+- `python3 tools/bullshit_scan.py . --check`: `findings=0 suppressed=13` (allowlist entries have
+  reason/owner/expiry; reviewed: Modal container tool paths, CUDA comment table, justified LOC ceilings
+  and structural GLSL/CPU-dispatch repetition).
+- `blood test src -k lfm3 -k d1 --release`: 15/15 PASS.
+- `blood test server -k "LFM3" --release`: 7/7 PASS.
+
+## Correctness gates
+
+| Gate | Result | Evidence (W3 measurement) |
+|---|---|---|
+| Greedy parity official (20 prompts, n=10) | **PASS** 20/20 exact | `check_lfm3_parity.py --oracle tests/oracle/oracle_official_g10.json` |
+| Greedy parity Cyber (20 prompts, n=10) | **PASS** 20/20 exact (1 trailing-EOS normalized) | same with `oracle_cyber_g10.json` |
+| Cyber chat/tool oracle | **PASS** `CHAT_ORACLE PASS` (plain + tools; thinking/tool calls match) | `check_lfm3_chat_oracle.py` |
+| Template crosscheck official + Cyber | **PASS** 4/4 prompt-id cases each | `check_lfm3_template_crosscheck.py` |
+| Replay determinism official + Cyber | **PASS** greedy and sampled identical | `check_lfm3_replay.py` |
+| Long context ctx=4096 n=8 | **PASS** 4,081 tokens, boundary over-ctx clean error | prefill 14,696 ms, decode 119 ms, tokens [34,331,2251,20,6628,34,331,2251], peak RSS 1,222.5 MiB |
+| Long context ctx=32768 n=8 (>32K guard) | **PASS** 32,753 tokens, boundary clean error | wall 212.11 s, prefill 210,369 ms (155.69 tok/s), decode 466 ms (17.17 tok/s), peak RSS 1,560.3 MiB |
+| `BCPP_NO_HOST_IMPORT=1` equality | **PASS** official/Cyber `prompt_ids`+`tokens` identical; all 4 d1 stdout byte-identical | measured 2026-12-28 UTC |
+| d1 4 fixtures vs pre-change `b037f29` | **PASS** stdout byte-identical on all 4 | req1 1,137.8 MiB / 0.743 s; req2 1,129.7 MiB / 0.753 s; req3 1,138.9 MiB / 0.764 s; req4 1,139.3 MiB / 0.794 s; anon 46.0–50.5 MiB; limits RSS<=1,350,000 kB, wall<=0.9 s |
+| Memory official / Cyber Hello n=8 ctx4096 | **PASS** peak RSS 1,224.4 / 1,223.3 MiB, anon 50.2 / 49.1 MiB | limits 1.45 GB / 300 MB |
+
+## Benchmarks — `shared_3072` (3,292 tokens, n=32, ctx=4096, rounds=3, warmup=1)
+
+Median of 3 measured rounds after warmup; tokens stable and equal to the committed baseline JSON
+(`bench/results/{baseline,blood}_{official,cyber}_shared_3072.json`):
+
+| Model | Decode tok/s (gate >=97) | Prefill tok/s (gate >=480) | Tokens |
+|---|---:|---:|---|
+| LFM3-1.7B official | **102.89** (311 ms median) | **488.50** (6,739 ms median) | exact match, stable |
+| LFM3-1.7B-Cyber | **102.56** (312 ms median) | **486.12** (6,772 ms median) | exact match, stable |
+
+(The benchmark was started after GPU cooldown; an external unrelated CPU-only process was present
+during W3, so values are conservative.)
+
+## Server e2e (ports 18093/18094)
+
+PASS on official and Cyber at `2c516fa`: `/health` reports `status=ok`, `architecture=lfm3`,
+model, ctx=4096, `kv_bytes=55,574,528`, counters; `/v1/models`; OpenAI and Anthropic
+stream/non-stream return content `"4"` and non-empty thinking (`reasoning_content` / thinking
+blocks, 211 / 231 chars); stream == non-stream == CLI; repeated >=256-token prompt increments
+`prefix_cache_hits=1`, `prefix_cache_tokens=624` and returns the same answer on both models.
+
+W3 at frozen `0de17a5` found and reported the prefix-cache defect: the second identical
+625-token request returned `{"error":{"message":"checkpoint length does not match its header",
+"type":"server_error"}}` and `prefix_cache_hits` stayed 0 (reproduced on baseline `b037f29`).
+Cause: `checkpoint_header`/`import_state` computed full-KV payload as `n_full * 2 * pos_bytes`
+(per-head) while `export_state` wrote each of `kv_heads` heads. Fixed by `78be03a
+fix(lfm3): include kv_heads in checkpoint full-KV payload size`; targeted W3 re-check on
+`2c516fa` (clean clone, `server_e2e_A.py`, official+Cyber) passed as above; scanner remained
+`findings=0 suppressed=13`.
+
+## Hygiene
+
+- Clean clone contains no weights, generated SPIR-V, binaries or local `HANDOFF/` files; tracked
+  d1 fixtures/oracles are intentional and hashes match the local references.
+- Scanner findings 0, suppressed allowlist items reviewed (13).

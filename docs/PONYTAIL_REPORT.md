@@ -3,7 +3,7 @@
 ## Provenance and method
 
 - Scope: git-tracked hand-written source and documentation in this repository.
-  W0 reference commit `b037f29`; final source-polish commit `d5a8c47` (later
+  W0 reference commit `b037f29`; final source-polish commit `11e9df0` (later
   docs/CI-only commits do not change source counts).
 - LOC definition: physical lines in git-tracked `.blood`, `.c`, `.h`, `.cpp`,
   `.hpp`, `.m`, `.mm`, `.metal`, `.cu`, `.cuh`, `.comp`, `.inc`, `.glsl`, `.py`,
@@ -11,6 +11,10 @@
   vendored, asset, result and model trees/files (`src/unicode_tables.blood`,
   `src/vulkan/vulkan.h`, `docs/blood-ref/`, `docs/upstream/`, `bench/results/`,
   `tests/expected/`, `tests/prompts/`, `models/`, `build/`, `.blood/`).
+- Scanner scope: the mandated truth/hygiene gate `tools/bullshit_scan.py`
+  (601 LOC, 1 file) is counted separately. The primary table below is
+  product/tooling source at the source-polish commit excluding that audit tool;
+  the scanner-inclusive row shows the complete final tree for transparency.
 - Duplicate/dead/documentation scan: git-tracked files at the same commits. Its
   code LOC metric excludes `.inc` templates while the canonical count includes
   them (this repository has 1,301 `.inc` LOC); duplicate block counts cover the
@@ -26,7 +30,7 @@
 | Hand-written LOC | 41,452 LOC | 32,410 LOC |
 | Source files | 179 | 203 |
 | README lines | 200 lines | 210 lines |
-| All Markdown lines | 2,048 lines | 2,258 lines |
+| All Markdown lines | 2,048 lines | 2,453 lines |
 | Duplicate function groups / raw repeated-body lines | 64 / 3,377 | 22 / 88 |
 | Repeated 5-line windows / upper duplicate lines | 898 / 39,830 | 80 / 1,165 |
 | Dead private symbols | 2 | 0 |
@@ -34,8 +38,8 @@
 | Comment/LOC ratio | 3.6 percent | 4.7 percent |
 
 Saved 9,042 LOC (21.81% of baseline), 2,824 LOC below the target. Status:
-**PASS**. All Markdown grew because architecture notes, the scanner allowlist,
-oracle fixtures and evidence stats were added; README stayed within its budget.
+**PASS**. Including the mandated 601-LOC audit scanner, the final tree is
+33,011 LOC (20.36% saved), still 2,223 LOC below target — **PASS**.
 
 Verification evidence retained: 15/15 Blood unit tests (`lfm3`/`d1`), 7/7 LFM3
 server tests, and greedy parity 20/20 for official LFM3-1.7B FP16, 20/20 for
