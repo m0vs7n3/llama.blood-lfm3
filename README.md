@@ -73,6 +73,20 @@ Other measurements on the current build:
 | 4,081-token prompt, n=8 | prefill 8,704 ms · 469 tok/s, decode 74 ms, peak RSS 1,224 MiB |
 | 40,977-token prompt (`--ctx 49152`), n=2 | prefill 151.2 s · 271 tok/s, peak RSS 1,750 MiB |
 
+### LFM3-2B / d1-2B decision model
+
+`bcpp d1` runs one packed forward pass and returns calibrated JSON answers (no generated
+text). The memory pass — zero-copy weight mapping plus per-pack lazily sized scratch
+instead of `--ctx`-sized buffers — cuts peak RSS by ~40% with byte-identical answers:
+
+| d1-2B decision request (93 tokens, `--ctx 4096`) | Baseline | Blood | Change |
+|---|---:|---:|---:|
+| Peak RSS | 1,907 MiB | **1,139 MiB** | **−40%** |
+| Wall time | 0.78 s | **0.70 s** | **1.11×** |
+| Answer JSON (choice/noul, score, number+estimate, date+text) | — | **byte-identical** | — |
+
+`bench/results/{baseline,blood}_d1_decision.json`.
+
 Memory on the 1.10 GB files (peak `VmHWM`, `smaps_rollup` Anonymous ~50 MiB; weights are
 file-backed and reclaimable):
 

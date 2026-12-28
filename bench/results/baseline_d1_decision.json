@@ -1,0 +1,11 @@
+{
+ "label": "official_d1_decision",
+ "model": "d1-2B-Q4_K_M.gguf",
+ "kind": "d1-2B decision (single packed set)",
+ "request_tokens": 93,
+ "ctx": 4096,
+ "peak_rss_mib": 1907.2,
+ "wall_s": 0.78,
+ "note": "commit 64fa7b7, before zero-copy weights and lazy per-pack scratch",
+ "answers_match_blood": true
+}

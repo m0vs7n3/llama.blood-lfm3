@@ -104,6 +104,9 @@ tokens also match the llama.cpp oracle). Additional current-build measurements:
 - 40,977 tokens at `--ctx 49152`: prefill 151.2 s (271 tok/s), 1,750 MiB peak RSS
   (weights file-backed + 609 MB FP16 KV; ~48 MiB anonymous).
 - `--ctx 32768`: 1,561 MiB peak RSS FP16, 1,373 MiB with `--kv-q8`.
+- LFM3-2B / d1-2B decision request (93 tokens, `--ctx 4096`): peak RSS 1,907 MiB →
+  **1,139 MiB**, wall 0.78 s → **0.70 s**, answers byte-identical on choice/noul, score,
+  number+estimate and date+text fixtures.
 - `bench/bench_lfm3.py` records JSON summaries in `bench/results/`.
 
 ## Server
