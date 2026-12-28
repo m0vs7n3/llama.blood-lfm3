@@ -901,7 +901,8 @@ pub fn Lfm3Graph.checkpoint_header(gr: Lfm3Graph) -> Vec<u8> {
     let swa_layer_bytes = lfm3_kv_layer_bytes(c, gr.swa_cap, gr.kv_q8)
     let full_layer_bytes = lfm3_kv_layer_bytes(c, gr.full_cap, gr.kv_q8)
     let pos_bytes = lfm3_kv_pos_head_bytes(c, gr.pos, gr.kv_q8)
-    let payload_len = conv_bytes + 2 * n_swa.to_u64() * swa_layer_bytes + n_full.to_u64() * 2 * pos_bytes
+    // export_state stores each full-attention KV head's first `pos` rows separately.
+    let payload_len = conv_bytes + 2 * n_swa.to_u64() * swa_layer_bytes + n_full.to_u64() * 2 * c.kv_heads.to_u64() * pos_bytes
     let b: Vec<u8> = []
     for ch in std.bytes.of_str(LFM3_CKPT_MAGIC) { b.push(ch) }
     b.push_u32_le(LFM3_CKPT_VERSION)
@@ -1013,7 +1014,8 @@ pub fn Lfm3Graph.import_state(mut gr: Lfm3Graph, data: [u8]) needs { GpuSys } fa
     if conv_bytes != want_conv || swa_layer_bytes != want_swa || full_layer_bytes != want_full {
         fail GpuError { message: "checkpoint geometry does not match this graph" }
     }
-    let expected = conv_bytes + 2 * n_swa.to_u64() * swa_layer_bytes + n_full.to_u64() * 2 * want_pos
+    // Matches export_state's per-head full-KV rows.
+    let expected = conv_bytes + 2 * n_swa.to_u64() * swa_layer_bytes + n_full.to_u64() * 2 * c.kv_heads.to_u64() * want_pos
     if expected != payload_len { fail GpuError { message: "checkpoint payload size is inconsistent" } }
     let at = LFM3_CKPT_HEADER
     gr.conv_state.write(0, data[at..at + conv_bytes].clone())?
