@@ -192,10 +192,8 @@ tests/fixtures/d1/                   d1 request fixtures with expected answers
 
 ## Documentation
 
-- [`docs/README.md`](docs/README.md) — full documentation index
-- [`docs/LFM3.md`](docs/LFM3.md) · [`docs/D1_SPEC.md`](docs/D1_SPEC.md) · [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
-- [`docs/VERIFICATION.md`](docs/VERIFICATION.md) · [`docs/BULLSHIT_ALLOW.md`](docs/BULLSHIT_ALLOW.md)
-- [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md) · [`THIRD_PARTY.md`](THIRD_PARTY.md)
+- [`docs/README.md`](docs/README.md) — index: [`LFM3.md`](docs/LFM3.md) · [`D1_SPEC.md`](docs/D1_SPEC.md) · [`ARCHITECTURE.md`](docs/ARCHITECTURE.md)
+  · [`VERIFICATION.md`](docs/VERIFICATION.md) · [`BULLSHIT_ALLOW.md`](docs/BULLSHIT_ALLOW.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md) · [`THIRD_PARTY.md`](THIRD_PARTY.md)
 
 ## Known limits
 
