@@ -16,7 +16,7 @@ BINARY_EXTS = {".png",".jpg",".jpeg",".gif",".webp",".ico",".pdf",".svgz",".zip"
 SOURCE_EXTS = {".py",".blood",".c",".h",".cpp",".hpp",".m",".mm",".metal",".cu",".cuh",".comp",".sh"}
 ARTIFACT_RE = re.compile(r"(\.spv$|vulkan_spirv\.h$|kernels_fatbin\.h$|kernels\.fatbin$|"
     r"\.(o|a|so|dylib|dll|exe|pyc|pyo|gguf|fatbin|metallib|class|jar)$)")
-CLAIM_DOC_SKIP = re.compile(r"^(docs/(PLAN|GATE0)\.md$|docs/verification\.md$|docs/VERIFICATION\.md$|docs/FROZEN\.sha256$)")
+CLAIM_DOC_SKIP = re.compile(r"^(docs/(?:archive/)?(PLAN|GATE0)\.md$|docs/verification\.md$|docs/VERIFICATION\.md$|docs/FROZEN\.sha256$)")
 MAX_SCAN_BYTES = 2_000_000
 EVIDENCE_PREFIXES = ("bench/results/", "docs/stats/")
 EVIDENCE_FILES = {"docs/verification.md", "docs/benchmarks.json"}  # matched case-insensitively (docs/VERIFICATION.md)

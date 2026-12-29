@@ -178,12 +178,24 @@ src/kernels/cuda, src/kernels/*.metal  upstream CUDA / Metal kernels
 server/                              HTTP server (OpenAI/Anthropic routes, engines, tests)
 bench/                               benchmark harness and baseline measurements
 tests/                               Python oracle/parity/long-context/replay checks
+docs/README.md                       documentation index
 docs/LFM3.md                         LFM3 architecture, memory, build, server, benchmarks
+docs/D1_SPEC.md                      d1-2B decision-model spec, packing, readout, shapes
 docs/ARCHITECTURE.md                 layout, support matrix, evidence and large-file notes
+docs/VERIFICATION.md                 verification gates, benchmarks and evidence log
+docs/BULLSHIT_ALLOW.md               reviewed scanner allowlist entries
 docs/stats/lfm3_results.json         benchmark, memory and parity evidence summary
+docs/archive/                        historical reports (PLAN, GATE0, PONYTAIL_REPORT)
 tests/oracle/                        saved llama.cpp greedy parity oracles
 tests/fixtures/d1/                   d1 request fixtures with expected answers
 ```
+
+## Documentation
+
+- [`docs/README.md`](docs/README.md) — full documentation index
+- [`docs/LFM3.md`](docs/LFM3.md) · [`docs/D1_SPEC.md`](docs/D1_SPEC.md) · [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
+- [`docs/VERIFICATION.md`](docs/VERIFICATION.md) · [`docs/BULLSHIT_ALLOW.md`](docs/BULLSHIT_ALLOW.md)
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md) · [`THIRD_PARTY.md`](THIRD_PARTY.md)
 
 ## Known limits
 

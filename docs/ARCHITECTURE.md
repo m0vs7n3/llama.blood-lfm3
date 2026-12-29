@@ -57,7 +57,7 @@ Llama3/ChatMl/Gemma generically; LFM3 uses the Cyber ChatML/tool template from
   numbers from `bench/results/*.json`, `README.md`, `docs/LFM3.md` and the local
   handoff logs.
 - `tests/check_lfm3_smoke.sh` is the standalone CLI smoke check (selfcheck,
-  tokenize, greedy `lfm3 --json`). `docs/PLAN.md` and `docs/GATE0.md` are
+  tokenize, greedy `lfm3 --json`). `docs/archive/PLAN.md` and `docs/archive/GATE0.md` are
   historical upstream build-process notes, not current support claims.
 
 ## Files above the scanner line budget
