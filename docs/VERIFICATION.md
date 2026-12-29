@@ -24,11 +24,11 @@ Clean clone at `0de17a5`; no local artifacts; `git status --short` clean after a
 - `bash tools/build_vulkan.sh` (65 kernels) and `blood check`: PASS.
 - `blood build bcpp.main --release -o bcpp` and `llama_blood_server.main -o llama-blood-server`: PASS.
 - `python3 tools/bullshit_scan.py --self-test`: `self-test OK (22 fixture findings)`.
-- `python3 tools/bullshit_scan.py . --check`: `findings=0 suppressed=13` (allowlist entries have
+- `python3 tools/bullshit_scan.py . --check`: `findings=0 suppressed=18` (allowlist entries have
   reason/owner/expiry; reviewed: Modal container tool paths, CUDA comment table, justified LOC ceilings
-  and structural GLSL/CPU-dispatch repetition).
-- `blood test src -k lfm3 -k d1 --release`: 15/15 PASS.
-- `blood test server -k "LFM3" --release`: 7/7 PASS.
+  and structural GLSL/Metal/CPU-dispatch/C-cleanup repetition).
+- `blood test src -k lfm3 -k d1 --release`: 16/16 PASS.
+- `blood test server -k "LFM3" --release`: 9/9 PASS.
 
 ## Correctness gates
 
@@ -73,10 +73,13 @@ Cause: `checkpoint_header`/`import_state` computed full-KV payload as `n_full * 
 (per-head) while `export_state` wrote each of `kv_heads` heads. Fixed by `78be03a
 fix(lfm3): include kv_heads in checkpoint full-KV payload size`; targeted W3 re-check on
 `2c516fa` (clean clone, external e2e harness, official+Cyber) passed as above; scanner remained
-`findings=0 suppressed=13`.
+`findings=0 suppressed=13`. Subsequent `polish/A` commit `f073e18` added review fixes (including
+regression tests for `78be03a`, prefix-cache hit guard, and split `</tool_call>` streaming), raising
+unit tests to `16/16` (`src`) and `9/9` (`server`); removing the scanner's 5-group truncation
+loophole surfaced 3 previously-hidden structural entries, now allowlisted (`findings=0 suppressed=18`).
 
 ## Hygiene
 
 - Clean clone contains no weights, generated SPIR-V, binaries or local `HANDOFF/` files; tracked
   d1 fixtures/oracles are intentional and hashes match the local references.
-- Scanner findings 0, suppressed allowlist items reviewed (13).
+- Scanner findings 0, suppressed allowlist items reviewed (18).

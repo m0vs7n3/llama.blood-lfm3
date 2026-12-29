@@ -3,8 +3,8 @@
 ## Provenance and method
 
 - Scope: git-tracked hand-written source and documentation in this repository.
-  W0 reference commit `b037f29`; prior source-fix ancestor `78be03a` (metrics
-  below reflect current working-tree counts after the `polish/A` review fixes).
+  W0 reference commit `b037f29`; final source commit `f073e18` (later
+  docs-only commits do not change source counts).
 - LOC definition: physical lines in git-tracked `.blood`, `.c`, `.h`, `.cpp`,
   `.hpp`, `.m`, `.mm`, `.metal`, `.cu`, `.cuh`, `.comp`, `.inc`, `.glsl`, `.py`,
   `.sh` files plus `Makefile` and `CMakeLists.txt`, excluding generated,
@@ -27,22 +27,22 @@
 
 | Metric | W0 | Final |
 |---|---:|---:|
-| Hand-written LOC | 41,452 LOC | 32,412 LOC |
-| Hand-written LOC incl. scanner (204 files, final tree) | 41,452 LOC | 33,013 LOC (20.36% saved — PASS) |
+| Hand-written LOC | 41,452 LOC | 32,579 LOC |
+| Hand-written LOC incl. scanner (204 files, final tree) | 41,452 LOC | 33,176 LOC (19.97% saved — PASS) |
 | Source files | 179 | 203 |
 | README lines | 200 lines | 210 lines |
-| All Markdown lines | 2,048 lines | 2,536 lines |
+| All Markdown lines | 2,048 lines | 2,558 lines |
 | Duplicate function groups / raw repeated-body lines | 64 / 3,377 | 22 / 88 |
 | Repeated 5-line windows / upper duplicate lines | 898 / 39,830 | 80 / 1,165 |
 | Dead private symbols | 2 | 0 |
 | Documentation duplicate lines / paragraphs | 1 / 0 | 2 / 0 |
 | Comment/LOC ratio | 3.6 percent | 4.7 percent |
 
-Saved 9,040 LOC (21.81% of baseline), 2,822 LOC below the target. Status:
-**PASS**. Including the mandated 601-LOC audit scanner, the final tree is
-33,013 LOC (20.36% saved), still 2,221 LOC below target — **PASS**.
+Saved 8,873 LOC (21.41% of baseline), 2,655 LOC below the target. Status:
+**PASS**. Including the mandated 597-LOC audit scanner, the final tree is
+33,176 LOC (19.97% saved), still 2,058 LOC below target — **PASS**.
 
-Verification evidence retained: 15/15 Blood unit tests (`lfm3`/`d1`), 7/7 LFM3
+Verification evidence retained: 16/16 Blood unit tests (`lfm3`/`d1`), 9/9 LFM3
 server tests, and greedy parity 20/20 for official LFM3-1.7B FP16, 20/20 for
 Cyber FP16, 20/20 for official with `--kv-q8`, and 17/20 for Cyber with
 `--kv-q8` (see `docs/LFM3.md` and `README.md`).
