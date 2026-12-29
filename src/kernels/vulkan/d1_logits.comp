@@ -84,15 +84,19 @@ void main() {
   uint slot = ld32_b2(pc.o[2] + pair * 8u);
   uint tok = ld32_b2(pc.o[2] + pair * 8u + 4u);
   uint part = tid & 3u;
-  uint k0 = (tid >> 2u) * 32u;
+  uint row_off = pc.o[1] + tok * row_bytes;
+  uint x_base = (pc.o[0] >> 2) + slot * n_in;
   float sum = 0.0;
-  if (k0 < n_in) {
-    vec4 v0, v1;
-    dec_any(qt, pc.o[1] + tok * row_bytes, k0, part, v0, v1);
-    uint xp = (pc.o[0] >> 2) + slot * n_in + k0 + 8u * part;
-    vec4 x0 = vec4(b0.x[xp], b0.x[xp + 1u], b0.x[xp + 2u], b0.x[xp + 3u]);
-    vec4 x1 = vec4(b0.x[xp + 4u], b0.x[xp + 5u], b0.x[xp + 6u], b0.x[xp + 7u]);
-    sum = dot(v0, x0) + dot(v1, x1);
+  for (uint base = 0u; base < n_in; base += 2048u) {
+    uint k0 = base + (tid >> 2u) * 32u;
+    if (k0 < n_in) {
+      vec4 v0, v1;
+      dec_any(qt, row_off, k0, part, v0, v1);
+      uint xp = x_base + k0 + 8u * part;
+      vec4 x0 = vec4(b0.x[xp], b0.x[xp + 1u], b0.x[xp + 2u], b0.x[xp + 3u]);
+      vec4 x1 = vec4(b0.x[xp + 4u], b0.x[xp + 5u], b0.x[xp + 6u], b0.x[xp + 7u]);
+      sum += dot(v0, x0) + dot(v1, x1);
+    }
   }
   red[tid] = sum;
   barrier();

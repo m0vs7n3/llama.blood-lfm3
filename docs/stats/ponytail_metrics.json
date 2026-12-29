@@ -4,13 +4,13 @@
   "provenance": {
     "method": "git-tracked hand-written source lines: .blood .c .h .cpp .hpp .m .mm .metal .cu .cuh .comp .inc .glsl .py .sh plus Makefile/CMakeLists.txt; excludes generated/vendored/assets/results/models/docs reference trees",
     "w0_commit": "b037f29",
-    "final_source_commit": "11e9df0",
-    "measured_on": "2026-12-28",
+    "final_source_commit": "78be03a",
+    "measured_on": "2026-12-29",
     "w0_loc": 41452,
     "target_reduction_pct": 15,
     "inc_template_loc": 1301,
     "loc_scope": "product and tooling source at final_source_commit, excluding the mandated audit scanner tools/bullshit_scan.py",
-    "scanner_loc_excluded": 601
+    "scanner_loc_excluded": 597
   },
   "loc": {
     "w0": 41452,
@@ -55,12 +55,12 @@
     {
       "path": "src/d1.blood",
       "w0": 2400,
-      "final": 2377
+      "final": 2398
     },
     {
       "path": "src/vulkan_bridge.c",
       "w0": 2060,
-      "final": 2046
+      "final": 2075
     },
     {
       "path": "src/cpu_bridge.c",
@@ -70,12 +70,12 @@
     {
       "path": "src/lfm3.blood",
       "w0": 1465,
-      "final": 1416
+      "final": 1428
     },
     {
       "path": "server/lfm3.blood",
       "w0": 706,
-      "final": 692
+      "final": 704
     }
   ],
   "test_counts": {

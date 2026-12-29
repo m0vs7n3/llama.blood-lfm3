@@ -133,3 +133,42 @@ test "LFM3 streaming drops a trailing im_end marker" {
     assert ev_text(b).is_empty()
     assert ev_text(st.finish()).is_empty()
 }
+
+test "LFM3 streaming matches tool_call closing tag split across chunks" {
+    let st = Lfm3Stream.new(false)
+    let calls: Vec<str> = []
+    let text: str = ""
+    for chunk in ["<tool_call>\n<function=ping>\n<parameter=host>\na\n</parameter>\n</function>\n</too", "l_ca", "ll> done"] {
+        for ev in st.push(chunk) {
+            match ev {
+                .Text(s) => text.push(s),
+                .Call { name, args } => calls.push("$name $args"),
+                .Think(_) => {}
+            }
+        }
+    }
+    text.push(ev_text(st.finish()))
+    assert calls.len() == 1 && calls[0].starts_with("ping ") && calls[0].contains("\"a\"")
+    assert text == "done"
+
+    // Also test char-by-char splitting of </tool_call>.
+    let st2 = Lfm3Stream.new(false)
+    let saw = false
+    let body = "<tool_call>\n<function=f>\n</function>\n</tool_call>"
+    for i in 0u64..body.len() {
+        for ev in st2.push(body[i..i + 1].clone()) {
+            match ev { .Call { name, .. } => { if name == "f" { saw = true } }, .Text(_) => {}, .Think(_) => {} }
+        }
+    }
+    assert saw
+    assert ev_text(st2.finish()).is_empty()
+}
+
+test "LFM3 prefix cache hit requires cached prefix strictly shorter than prompt" {
+    assert lfm3_prefix_cache_can_hit(true, 256, 256, 257)
+    assert !lfm3_prefix_cache_can_hit(true, 256, 256, 256)
+    assert !lfm3_prefix_cache_can_hit(true, 256, 256, 200)
+    assert !lfm3_prefix_cache_can_hit(true, 256, 255, 300)
+    assert !lfm3_prefix_cache_can_hit(false, 256, 256, 300)
+    assert !lfm3_prefix_cache_can_hit(true, 0, 0, 300)
+}

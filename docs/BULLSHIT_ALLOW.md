@@ -68,3 +68,21 @@ exceptions are listed here. Every entry has a reason, owner and expiry.
 - owner: m0vs7n3
 - expiry: 2027-06-30
 - rule: repeated_block
+
+## src/vulkan_bridge.c
+- reason: Repeated error-cleanup paths in bc_cb_begin_impl release partially constructed Vulkan objects before returning; structural C cleanup boilerplate.
+- owner: m0vs7n3
+- expiry: 2027-06-30
+- rule: repeated_block
+
+## src/kernels/matmul_dec.metal
+- reason: Upstream Metal decode matmul variants repeat structural threadgroup/loop setup across quant types.
+- owner: m0vs7n3
+- expiry: 2027-06-30
+- rule: repeated_block
+
+## src/kernels/matmul_pre.metal
+- reason: Upstream Metal prefill matmul variants repeat structural threadgroup/loop setup across quant types.
+- owner: m0vs7n3
+- expiry: 2027-06-30
+- rule: repeated_block

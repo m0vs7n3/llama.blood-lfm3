@@ -210,6 +210,7 @@ pub fn parse_lfm3_meta(head: [u8], file_len: u64) -> Lfm3Meta fails { GpuError }
     if n_layers == 0 || n_embd == 0 || n_ff == 0 || heads == 0 || head_dim == 0 || head_dim % 2 != 0 {
         fail GpuError { message: "invalid zero or odd LFM3 dimension in GGUF metadata" }
     }
+    if conv_k < 2 { fail GpuError { message: "invalid LFM3 shortconv l_cache $conv_k, expected at least 2" } }
     if context_length == 0 { fail GpuError { message: "invalid LFM3 context length" } }
     let kv_counts = lfm3_per_layer_u32(head, "lfm3.attention.head_count_kv", n_layers.to_u64())?
     let swa_flags = lfm3_read_bool_array(head, "lfm3.attention.sliding_window_pattern", n_layers.to_u64())?
@@ -656,12 +657,6 @@ priv fn Lfm3Graph.put_batch(mut gr: Lfm3Graph, tokens: [u32], pos0: u32) needs {
     gr.io.clear()
     for id in tokens { gr.io.push_u32_le(id) }
     gr.tokens.write(0, gr.io)?
-    gr.io.clear()
-    for i in 0u64..n {
-        gr.io.push_u32_le((pos0.to_u64() + i).to_u32())
-        gr.io.push_u32_le((((pos0.to_u64() + i) * d)).to_u32())
-        gr.io.push_u32_le((((pos0.to_u64() + i) % gr.swa_cap.to_u64()) * d).to_u32())
-    }
     let pbytes: Vec<u8> = []
     let fbytes: Vec<u8> = []
     let sbytes: Vec<u8> = []
@@ -777,6 +772,7 @@ priv fn Lfm3Graph.enc_forward(gr: Lfm3Graph, enc: Enc, n: u32, pos0: u32, head: 
                 if gr.template_ok { enc.buf(5, gr.positions, 0)? }
                 enc.params(4, [flags, c.heads, c.kv_heads, c.head_dim, cap, pos0, window, scale.to_bits()])?
                 enc.dispatch([dgx, 1u32, 1u32], [256u32, 1u32, 1u32])?
+                enc.barrier()?
                 if gr.template_ok {
                     // bc_enc_pipeline clears slot bindings; rebind for the merge pipe.
                     let merge_pipe = if gr.kv_q8 {
@@ -888,6 +884,15 @@ pub const LFM3_CKPT_MAGIC: str = "LBLF0001"
 pub const LFM3_CKPT_VERSION: u32 = 2
 pub const LFM3_CKPT_HEADER: u64 = 96
 
+/// Payload byte count for an exact LFM3 hybrid-state checkpoint (shared by export/import).
+pub fn lfm3_ckpt_payload_bytes(c: Config, n_full: u32, n_swa: u32, swa_cap: u32, conv_k: u32, pos: u32, kv_q8: bool) -> u64 {
+    let conv_bytes = c.layers.to_u64() * c.n_embd.to_u64() * (conv_k - 1).to_u64() * 4
+    let swa_layer_bytes = lfm3_kv_layer_bytes(c, swa_cap, kv_q8)
+    let pos_bytes = lfm3_kv_pos_head_bytes(c, pos, kv_q8)
+    // export_state stores each full-attention KV head's first `pos` rows separately.
+    conv_bytes + 2 * n_swa.to_u64() * swa_layer_bytes + n_full.to_u64() * 2 * c.kv_heads.to_u64() * pos_bytes
+}
+
 /// Layer geometry of a LFM3 graph's checkpoint.
 pub fn Lfm3Graph.checkpoint_header(gr: Lfm3Graph) -> Vec<u8> {
     let c = gr.config
@@ -900,9 +905,7 @@ pub fn Lfm3Graph.checkpoint_header(gr: Lfm3Graph) -> Vec<u8> {
     let conv_bytes = c.layers.to_u64() * e * (gr.conv_k - 1).to_u64() * 4
     let swa_layer_bytes = lfm3_kv_layer_bytes(c, gr.swa_cap, gr.kv_q8)
     let full_layer_bytes = lfm3_kv_layer_bytes(c, gr.full_cap, gr.kv_q8)
-    let pos_bytes = lfm3_kv_pos_head_bytes(c, gr.pos, gr.kv_q8)
-    // export_state stores each full-attention KV head's first `pos` rows separately.
-    let payload_len = conv_bytes + 2 * n_swa.to_u64() * swa_layer_bytes + n_full.to_u64() * 2 * c.kv_heads.to_u64() * pos_bytes
+    let payload_len = lfm3_ckpt_payload_bytes(c, n_full, n_swa, gr.swa_cap, gr.conv_k, gr.pos, gr.kv_q8)
     let b: Vec<u8> = []
     for ch in std.bytes.of_str(LFM3_CKPT_MAGIC) { b.push(ch) }
     b.push_u32_le(LFM3_CKPT_VERSION)
@@ -991,9 +994,10 @@ pub fn Lfm3Graph.import_state(mut gr: Lfm3Graph, data: [u8]) needs { GpuSys } fa
     let n_embd = std.bytes.load_u32_le(data, 44)
     let conv_bytes = std.bytes.load_u64_le(data, 48)
     let swa_layer_bytes = std.bytes.load_u64_le(data, 56)
-    let full_layer_bytes = std.bytes.load_u64_le(data, 64)
+    let _hdr_full_layer_bytes = std.bytes.load_u64_le(data, 64)
     let payload_len = std.bytes.load_u64_le(data, 72)
     let c = gr.config
+    let full_layer_bytes = lfm3_kv_layer_bytes(c, gr.full_cap, gr.kv_q8)
     let n_full_actual: u32 = 0
     let n_swa_actual: u32 = 0
     for ly in gr.layers {
@@ -1009,13 +1013,12 @@ pub fn Lfm3Graph.import_state(mut gr: Lfm3Graph, data: [u8]) needs { GpuSys } fa
     }
     let want_conv = c.layers.to_u64() * c.n_embd.to_u64() * (gr.conv_k - 1).to_u64() * 4
     let want_swa = lfm3_kv_layer_bytes(c, gr.swa_cap, gr.kv_q8)
-    let want_full = lfm3_kv_layer_bytes(c, gr.full_cap, gr.kv_q8)
     let want_pos = lfm3_kv_pos_head_bytes(c, pos, gr.kv_q8)
-    if conv_bytes != want_conv || swa_layer_bytes != want_swa || full_layer_bytes != want_full {
+    if conv_bytes != want_conv || swa_layer_bytes != want_swa {
         fail GpuError { message: "checkpoint geometry does not match this graph" }
     }
-    // Matches export_state's per-head full-KV rows.
-    let expected = conv_bytes + 2 * n_swa.to_u64() * swa_layer_bytes + n_full.to_u64() * 2 * c.kv_heads.to_u64() * want_pos
+    // Matches export_state's per-head full-KV rows; full_cap may differ as long as pos <= max_ctx.
+    let expected = lfm3_ckpt_payload_bytes(c, n_full, n_swa, gr.swa_cap, gr.conv_k, pos, gr.kv_q8)
     if expected != payload_len { fail GpuError { message: "checkpoint payload size is inconsistent" } }
     let at = LFM3_CKPT_HEADER
     gr.conv_state.write(0, data[at..at + conv_bytes].clone())?
@@ -1075,7 +1078,7 @@ pub fn Lfm3Graph.prefill(mut gr: Lfm3Graph, tokens: [u32]) needs { GpuSys } fail
 
 /// Split-K launch bands for decode attention, by total tokens so far.
 priv fn lf_dec_splits(total: u32) -> u32 {
-    if total >= 4096u32 { 16u32 } else if total >= 1536u32 { 8u32 } else if total >= 384u32 { 4u32 } else { 1u32 }
+    if total >= 4096u32 { 16u32 } else if total >= 1536u32 { 8u32 } else if total >= 512u32 { 4u32 } else { 1u32 }
 }
 
 /// Runs one token at `pos` through every layer and keeps its logits in the graph.
@@ -1286,6 +1289,10 @@ pub fn lfm3_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails {
         fail GpuError { message: "--system, --tools, --no-think, and --preserve-thinking need --chat" }
     }
     if !sampling_any && !chat { sp = SampleParams.greedy() }
+    if sp.temperature < 0.0f32 { fail GpuError { message: "--temp must be >= 0" } }
+    if sp.top_p <= 0.0f32 || sp.top_p > 1.0f32 { fail GpuError { message: "--top-p must be in (0, 1]" } }
+    if sp.min_p < 0.0f32 || sp.min_p > 1.0f32 { fail GpuError { message: "--min-p must be in [0, 1]" } }
+    if sp.repeat_penalty <= 0.0f32 { fail GpuError { message: "--repeat-penalty must be > 0" } }
     if !sp.is_plain_greedy() && !have_seed { sp.seed = std.perf.now_ns() }
     let sampling = !sp.is_plain_greedy()
     let text = if have_prompt { prompt } else { read_text_file(file)? }
@@ -1312,22 +1319,23 @@ pub fn lfm3_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails {
     if sampling {
         for t in ids { sampler.accept(t) }
     }
-    let t0 = std.perf.now_ns()
     let last = np - 1
     let cache_status: str = if cache_dir.is_empty() { "off" } else { "miss" }
     let cache_key: [u8; 32] = [0x11u8; 32]
+    let loaded = Lfm3CacheLoad { hit: false, payload: [], why: "" }
     if !cache_dir.is_empty() {
         let fd = lfm3_buf_digest(m.buf, m.file_len)?
         let mid = lfm3_model_id(fd, m.file_len)
-        cache_key = lfm3_prefix_key(mid, ids[0..last])
-        let loaded = lfm3_cache_load(cache_dir, cache_key)
-        if loaded.hit {
-            if try { gr.import_state(loaded.payload)?; true } catch { GpuError { .. } => false } {
-                cache_status = "hit"
-            } else {
-                // Stale or foreign checkpoint format: drop it and recompute the prefix below.
-                lfm3_cache_invalidate(cache_dir, cache_key)
-            }
+        cache_key = lfm3_prefix_key_kv(mid, ids[0..last], kv_q8)
+        loaded = lfm3_cache_load(cache_dir, cache_key)
+    }
+    let t0 = std.perf.now_ns()
+    if !cache_dir.is_empty() && loaded.hit {
+        if try { gr.import_state(loaded.payload)?; true } catch { GpuError { .. } => false } {
+            cache_status = "hit"
+        } else {
+            // Stale or foreign checkpoint format: drop it and recompute the prefix below.
+            lfm3_cache_invalidate(cache_dir, cache_key)
         }
     }
     if cache_status != "hit" {
@@ -1342,6 +1350,7 @@ pub fn lfm3_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails {
     let t1 = std.perf.now_ns()
     let mut_pos = np.to_u32()
     let generated: Vec<u32> = []
+    let decode_steps: u64 = 0
     let dec = Utf8Decoder.new()
     let reply_text: str = ""
     let stop_hit = false
@@ -1369,7 +1378,7 @@ pub fn lfm3_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails {
         generated.push(t)
         reply_text.push(dec.push(tok.token_bytes(t)))
         if stops.len() > 0 {
-            if (try reply_text.find(stops[0])) is .Ok(_) { stop_hit = true } else {
+            if !stops[0].is_empty() && (try reply_text.find(stops[0])) is .Ok(_) { stop_hit = true } else {
                 for k in 1u64..stops.len() {
                     if !stops[k].is_empty() && (try reply_text.find(stops[k])) is .Ok(_) { stop_hit = true }
                 }
@@ -1379,6 +1388,7 @@ pub fn lfm3_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails {
         if generated.len() >= n.to_u64() { break }
         if mut_pos >= ctx { break }
         gr.step(t, mut_pos)?
+        decode_steps += 1
         mut_pos += 1
     }
     reply_text.push(dec.finish())
@@ -1394,8 +1404,8 @@ pub fn lfm3_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails {
         let dms: u64 = (t2 - t1) / 1_000_000
         let ngen: u64 = generated.len()
         let ptok_s: u64 = if pms > 0 { np * 1000 / pms } else { 0 }
-        let dtok_s: u64 = if dms > 0 { ngen * 1000 / dms } else { 0 }
-        let gbs: u64 = if dms > 0 { m.file_len * ngen * 1000 / dms / 1_000_000_000 } else { 0 }
+        let dtok_s: u64 = if dms > 0 && decode_steps > 0 { decode_steps * 1000 / dms } else { 0 }
+        let gbs: u64 = if dms > 0 && decode_steps > 0 { m.file_len * decode_steps * 1000 / dms / 1_000_000_000 } else { 0 }
         let peak_kib = lfm3_peak_rss_kib()
         let kv_json: str = if kv_q8 { "true" } else { "false" }
         let tele = "\"generated\": $ngen, \"prefill_tok_s\": $ptok_s, \"decode_tok_s\": $dtok_s, \"est_decode_gbs\": $gbs, \"model_bytes\": ${m.file_len}, \"peak_rss_kib\": $peak_kib, \"kv_q8\": $kv_json"

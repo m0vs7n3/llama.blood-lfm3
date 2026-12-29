@@ -12,7 +12,7 @@ import sys
 
 def run(bin_path, model, extra):
     args = [bin_path, "lfm3", model, "--prompt", "Name three rivers.", "-n", "24",
-            "--seed", "42", "--json"] + extra
+            "--json"] + extra
     out = subprocess.run(args, capture_output=True, text=True, timeout=300)
     if out.returncode != 0:
         print("STDOUT:", out.stdout[-2000:])
@@ -26,7 +26,7 @@ def main():
     model, bin_path = sys.argv[1], sys.argv[2]
     cases = [
         ("greedy", []),
-        ("sampled", ["--chat", "--temp", "0.7", "--top-p", "0.95"]),
+        ("sampled", ["--chat", "--temp", "0.7", "--top-p", "0.95", "--seed", "42"]),
     ]
     for label, extra in cases:
         a = run(bin_path, model, extra)

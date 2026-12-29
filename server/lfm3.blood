@@ -189,8 +189,12 @@ pub fn Lfm3Stream.push(mut st: Lfm3Stream, text: str) -> Vec<Ev> {
                 lfs_block(mut st, block, mut out, mut evs)
                 continue
             }
-            st.call_buf.push(st.buf.clone())
-            st.buf = ""
+            let keep = lfs_suffix_prefix(st.buf, LF_TOOL_CLOSE)
+            let cut = st.buf.len() - keep
+            if cut > 0 {
+                st.call_buf.push(st.buf[0..cut].clone())
+                st.buf = st.buf[cut..].clone()
+            }
             break
         }
         if lfs_find(st.buf, LF_TOOL_OPEN) is .Some(at) {
@@ -230,6 +234,10 @@ pub fn Lfm3Stream.finish(mut st: Lfm3Stream) -> Vec<Ev> {
     } else {
         if st.in_call {
             let block = st.call_buf.clone()
+            if !st.buf.is_empty() {
+                block.push(st.buf.clone())
+                st.buf = ""
+            }
             st.in_call = false
             st.call_buf = ""
             lfs_block(mut st, block, mut out, mut evs)
@@ -444,6 +452,12 @@ priv fn Lfm3Engine.fail(mut en: Lfm3Engine, i: u64, message: str) {
     en.gens[i].phase = Phase.Done
 }
 
+/// Returns true only when a cached prefix snapshot strictly precedes `prompt_len`, so
+/// `prompt[last]` is never fed twice into the 13 short-conv layers.
+priv fn lfm3_prefix_cache_can_hit(has_state: bool, cache_len: u64, shared: u64, prompt_len: u64) -> bool {
+    has_state && cache_len > 0 && cache_len < prompt_len && shared >= cache_len
+}
+
 priv fn Lfm3Engine.advance(mut en: Lfm3Engine, i: u64) needs { bcpp.GpuSys } fails { bcpp.GpuError } {
     en.steps += 1
     if !en.gens[i].started {
@@ -452,15 +466,13 @@ priv fn Lfm3Engine.advance(mut en: Lfm3Engine, i: u64) needs { bcpp.GpuSys } fai
         if np == 0 { fail bcpp.GpuError { message: "the prompt has no tokens" } }
         if np > en.host.ctx.to_u64() { fail bcpp.GpuError { message: "the prompt has $np tokens, more than the context size of ${en.host.ctx}" } }
         let shared = lf_common_prefix(en.cache_toks.clone(), prompt.clone())
-        if !en.cache_state.is_empty() && en.cache_toks.len() > 0 && shared >= en.cache_toks.len() {
-            let snap = en.cache_state.clone()
-            en.gr.import_state(snap)?
+        if lfm3_prefix_cache_can_hit(!en.cache_state.is_empty(), en.cache_toks.len(), shared, np) {
+            en.gr.import_state(en.cache_state.view_of())?
             en.gens[i].prefill_at = en.cache_toks.len()
             en.cache_hits += 1
             en.cache_tokens += en.cache_toks.len()
         } else {
-            let init = en.initial.clone()
-            en.gr.import_state(init)?
+            en.gr.import_state(en.initial.view_of())?
             en.gens[i].prefill_at = 0
         }
         en.gens[i].started = true

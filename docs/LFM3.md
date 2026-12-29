@@ -34,8 +34,9 @@ blood build llama_blood_server.main --release -o llama-blood-server
 ```
 
 `vulkan_spirv.h` is generated and never committed. Device requirements: Vulkan 1.1
-compute with subgroup arithmetic (`head_dim` 128; shared memory <= 32 KiB for the prefill
-matmul kernels, automatically not dispatched above that).
+compute with subgroup size 32 arithmetic (`head_dim` 128; shared memory <= 32 KiB for the
+prefill matmul kernels, automatically not dispatched above that). `d1_logits.comp` loops
+over `n_in` in 2048-element chunks so embedding widths >= 2048 are fully reduced.
 
 ## Memory design (near-zero overhead)
 

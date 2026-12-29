@@ -1118,6 +1118,7 @@ priv fn d1_f32_bytes(v: [f32]) -> Vec<u8> {
 pub fn D1Graph.open(g: Gpu, m: Lfm3Model, max_seq: u32) -> D1Graph needs { GpuSys } fails { GpuError } {
     let c = m.config
     if max_seq == 0 { fail GpuError { message: "d1 sequence capacity must be positive" } }
+    if m.conv_k < 2 { fail GpuError { message: "d1 requires conv_k at least 2, got ${m.conv_k}" } }
     if c.head_dim > 128 { fail GpuError { message: "d1 attention needs head_dim at most 128, got ${c.head_dim}" } }
     if m.weights.token_embd.n_in % 32 != 0 {
         fail GpuError { message: "d1 selected logits need an embedding width multiple of 32, got ${m.weights.token_embd.n_in}" }
@@ -1190,6 +1191,26 @@ priv fn D1Graph.fit_scratch(mut gr: D1Graph, n: u32) needs { GpuSys } fails { Gp
     let gd = c.kv_heads.to_u64() * c.head_dim.to_u64()
     let f = c.n_ff.to_u64()
     let nb = n.to_u64()
+    gr.x.release()
+    gr.xn.release()
+    gr.q.release()
+    gr.qn.release()
+    gr.qr.release()
+    gr.k.release()
+    gr.kn.release()
+    gr.v.release()
+    gr.att.release()
+    gr.gated.release()
+    gr.o.release()
+    gr.o2.release()
+    gr.gate_vec.release()
+    gr.bcx.release()
+    gr.y.release()
+    gr.ffn_gate.release()
+    gr.ffn_up.release()
+    gr.ffn_act.release()
+    gr.positions.release()
+    gr.scope.release()
     gr.x = gr.g.buffer(nb * e * 4)?
     gr.xn = gr.g.buffer(nb * e * 4)?
     gr.q = gr.g.buffer(nb * hd * 4)?

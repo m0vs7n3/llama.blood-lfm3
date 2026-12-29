@@ -10,6 +10,9 @@ pub test "d1 numbers and units parse" {
     assert d1_parse_number("12.5%", "", false, "") == .Some(12.5f64)
     assert d1_parse_number("(1,250.25)", "", false, "") == .Some(-1250.25f64)
     assert d1_parse_number("2 million", "", false, "") == .Some(2000000.0f64)
+    assert d1_parse_number("$2bn", "", false, "") == .Some(2000000000.0f64)
+    assert d1_parse_number("$1.5bn", "", false, "") == .Some(1500000000.0f64)
+    assert d1_parse_number("1’000.50", "", false, "") == .Some(1000.5f64)
     assert d1_parse_number("hello", "", false, "") is .None
 }
 
@@ -71,4 +74,8 @@ pub test "d1 json string paths align to byte spans" {
     assert text[ps[0].start..ps[0].end] == "x"
     assert ps[1].path == "/b/1/c"
     assert text[ps[1].start..ps[1].end] == "y"
+    // Unterminated trailing quotes must not underflow slice bounds.
+    assert d1_json_paths("\"").len() == 0
+    assert d1_json_paths("{\"a").len() == 0
+    assert d1_json_paths("{\"a\": \"x").len() == 0
 }

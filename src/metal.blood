@@ -184,4 +184,7 @@ pub fn Enc.wait_keep(e: Enc) -> GpuSpan needs { GpuSys } fails { GpuError } {
 }
 
 /// Destroys a persistent command buffer and its descriptor pools.
-pub fn Enc.drop_template(e: Enc) needs { GpuSys } fails { GpuError } { check(GpuSys.bc_cb_drop(e.cb))? }
+pub fn Enc.drop_template(e: Enc) needs { GpuSys } fails { GpuError } {
+    check(GpuSys.bc_cb_drop(e.cb))?
+    GpuSys.bc_release(e.enc)
+}

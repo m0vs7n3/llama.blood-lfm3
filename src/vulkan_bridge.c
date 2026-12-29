@@ -87,7 +87,8 @@ typedef struct {
     X(CreateQueryPool, vkCreateQueryPool)                                                \
     X(DestroyQueryPool, vkDestroyQueryPool)                                              \
     X(GetQueryPoolResults, vkGetQueryPoolResults)                                        \
-    X(CmdWriteTimestamp, vkCmdWriteTimestamp)
+    X(CmdWriteTimestamp, vkCmdWriteTimestamp)                                            \
+    X(CmdResetQueryPool, vkCmdResetQueryPool)
 
 typedef struct {
 #define X(field, name) PFN_##name field;
@@ -529,10 +530,10 @@ int32_t bc_device_open(uint64_t *out_dev, uint64_t *out_queue) {
         int rank;
         switch (p.deviceType) {
             case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: rank = 0; break;
-            case VK_PHYSICAL_DEVICE_TYPE_CPU: rank = 1; break;
+            case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: rank = 1; break;
             case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU: rank = 2; break;
             case VK_PHYSICAL_DEVICE_TYPE_OTHER: rank = 3; break;
-            case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: rank = 4; break;
+            case VK_PHYSICAL_DEVICE_TYPE_CPU: rank = 4; break;
             default: rank = 5; break;
         }
         if (rank < best_rank) { best_rank = rank; best = (int)i; best_q = q; }
@@ -588,6 +589,10 @@ int32_t bc_device_open(uint64_t *out_dev, uint64_t *out_queue) {
     }
     if (has_ext_host_mem && hprops.minImportedHostPointerAlignment)
         ext_host_align = hprops.minImportedHostPointerAlignment;
+    if (subgroup_size != 32) {
+        g_vi.DestroyInstance(inst, NULL);
+        return bc_fail("Vulkan compute device must have subgroupSize == 32");
+    }
 
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = {
@@ -717,6 +722,7 @@ int32_t bc_device_open(uint64_t *out_dev, uint64_t *out_queue) {
     LOAD_DEV(DestroyQueryPool, vkDestroyQueryPool);
     LOAD_DEV(GetQueryPoolResults, vkGetQueryPoolResults);
     LOAD_DEV(CmdWriteTimestamp, vkCmdWriteTimestamp);
+    LOAD_DEV(CmdResetQueryPool, vkCmdResetQueryPool);
 #undef LOAD_DEV
 
     d->vk.GetDeviceQueue(dev, best_q.family, 0, &d->queue);
@@ -886,6 +892,8 @@ int32_t bc_buffer_new(uint64_t dev, uint64_t len, uint64_t *out_buf) {
 // no copy, pages stay file-backed and reclaimable by the OS.
 static int32_t bc_try_import_host_mmap(bc_dev *d, void *m, size_t map_len, size_t file_len, bc_buf **out) {
     if (!d->has_ext_host_mem || !d->GetMemoryHostPointerPropertiesEXT) return -1;
+    if (file_len == 0 || file_len > UINT64_MAX - 8 || map_len < file_len + 8) return -1;
+    if (map_len > d->props.limits.maxStorageBufferRange) return -1;
     uint64_t align = d->ext_host_align ? d->ext_host_align : (uint64_t)getpagesize();
     if (((uintptr_t)m & (align - 1)) != 0 || (map_len & (align - 1)) != 0) return -1;
     VkMemoryHostPointerPropertiesEXT hp = {
@@ -910,6 +918,10 @@ static int32_t bc_try_import_host_mmap(bc_dev *d, void *m, size_t map_len, size_
     if (r != VK_SUCCESS) return -1;
     VkMemoryRequirements req;
     d->vk.GetBufferMemoryRequirements(d->dev, vkbuf, &req);
+    if (req.size > map_len || (req.alignment > 0 && ((uintptr_t)m % req.alignment) != 0)) {
+        d->vk.DestroyBuffer(d->dev, vkbuf, NULL);
+        return -1;
+    }
     uint32_t valid = req.memoryTypeBits & hp.memoryTypeBits;
     uint32_t mt = UINT32_MAX;
     // Prefer device-local + host-coherent; the mmap is read-only so coherence is required.
@@ -1021,6 +1033,11 @@ int32_t bc_map_file(uint64_t dev, const uint8_t *path, size_t path_len, uint64_t
         }
         if (n == 0) break;
         off += (size_t)n;
+    }
+    if (off != file_len) {
+        bc_release(bc_handle(b));
+        close(fd);
+        return bc_fail("short read on model file");
     }
     (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
     close(fd);
@@ -1567,7 +1584,7 @@ static int32_t bc_cb_begin_impl(uint64_t queue, uint64_t *out_cb, uint64_t *out_
     if (!c || !e) { free(c); free(e); return bc_fail("out of memory"); }
     c->kind = BC_CB;
     c->queue = q;
-    c->dev = d;
+    c->dev = bc_dev_ref(d);
     c->begun = 0;
     c->submitted = 0;
     VkCommandPoolCreateInfo pci = {
@@ -1576,7 +1593,7 @@ static int32_t bc_cb_begin_impl(uint64_t queue, uint64_t *out_cb, uint64_t *out_
         .queueFamilyIndex = d->qfam,
     };
     VkResult r = d->vk.CreateCommandPool(d->dev, &pci, NULL, &c->cmd_pool);
-    if (r != VK_SUCCESS) { free(c); free(e); return bc_fail_vk(r, "vkCreateCommandPool"); }
+    if (r != VK_SUCCESS) { bc_dev_unref(d); free(c); free(e); return bc_fail_vk(r, "vkCreateCommandPool"); }
     VkCommandBufferAllocateInfo cai = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool = c->cmd_pool,
@@ -1586,6 +1603,7 @@ static int32_t bc_cb_begin_impl(uint64_t queue, uint64_t *out_cb, uint64_t *out_
     r = d->vk.AllocateCommandBuffers(d->dev, &cai, &c->cmd);
     if (r != VK_SUCCESS) {
         d->vk.DestroyCommandPool(d->dev, c->cmd_pool, NULL);
+        bc_dev_unref(d);
         free(c); free(e);
         return bc_fail_vk(r, "vkAllocateCommandBuffers");
     }
@@ -1594,6 +1612,7 @@ static int32_t bc_cb_begin_impl(uint64_t queue, uint64_t *out_cb, uint64_t *out_
     if (r != VK_SUCCESS) {
         d->vk.FreeCommandBuffers(d->dev, c->cmd_pool, 1, &c->cmd);
         d->vk.DestroyCommandPool(d->dev, c->cmd_pool, NULL);
+        bc_dev_unref(d);
         free(c); free(e);
         return bc_fail_vk(r, "vkCreateFence");
     }
@@ -1602,6 +1621,7 @@ static int32_t bc_cb_begin_impl(uint64_t queue, uint64_t *out_cb, uint64_t *out_
         d->vk.DestroyFence(d->dev, c->fence, NULL);
         d->vk.FreeCommandBuffers(d->dev, c->cmd_pool, 1, &c->cmd);
         d->vk.DestroyCommandPool(d->dev, c->cmd_pool, NULL);
+        bc_dev_unref(d);
         free(c); free(e);
         return bc_fail("vkCreateDescriptorPool failed");
     }
@@ -1611,6 +1631,7 @@ static int32_t bc_cb_begin_impl(uint64_t queue, uint64_t *out_cb, uint64_t *out_
         d->vk.DestroyFence(d->dev, c->fence, NULL);
         d->vk.FreeCommandBuffers(d->dev, c->cmd_pool, 1, &c->cmd);
         d->vk.DestroyCommandPool(d->dev, c->cmd_pool, NULL);
+        bc_dev_unref(d);
         free(c); free(e);
         return bc_fail("out of memory");
     }
@@ -1627,6 +1648,7 @@ static int32_t bc_cb_begin_impl(uint64_t queue, uint64_t *out_cb, uint64_t *out_
         d->vk.DestroyFence(d->dev, c->fence, NULL);
         d->vk.FreeCommandBuffers(d->dev, c->cmd_pool, 1, &c->cmd);
         d->vk.DestroyCommandPool(d->dev, c->cmd_pool, NULL);
+        bc_dev_unref(d);
         free(c); free(e);
         return bc_fail_vk(r, "vkBeginCommandBuffer");
     }
@@ -1644,6 +1666,7 @@ static int32_t bc_cb_begin_impl(uint64_t queue, uint64_t *out_cb, uint64_t *out_
         c->qlabel = calloc(cap, 64);
         if (c->qres && c->qlabel
             && d->vk.CreateQueryPool(d->dev, &qci, NULL, &c->qpool) == VK_SUCCESS) {
+            d->vk.CmdResetQueryPool(c->cmd, c->qpool, 0, cap * 2);
             c->prof = 1;
             c->qcap = cap;
             c->qn = 0;
@@ -1899,6 +1922,7 @@ int32_t bc_cb_wait(uint64_t cb, uint64_t *t0, uint64_t *t1) {
     if (c->fence) d->vk.DestroyFence(d->dev, c->fence, NULL);
     if (c->cmd) d->vk.FreeCommandBuffers(d->dev, c->cmd_pool, 1, &c->cmd);
     if (c->cmd_pool) d->vk.DestroyCommandPool(d->dev, c->cmd_pool, NULL);
+    bc_dev_unref(d);
     free(c);
     return r == VK_SUCCESS ? 0 : -1;
 }
@@ -1982,6 +2006,7 @@ int32_t bc_cb_drop(uint64_t cb) {
     if (c->fence) d->vk.DestroyFence(d->dev, c->fence, NULL);
     if (c->cmd) d->vk.FreeCommandBuffers(d->dev, c->cmd_pool, 1, &c->cmd);
     if (c->cmd_pool) d->vk.DestroyCommandPool(d->dev, c->cmd_pool, NULL);
+    bc_dev_unref(d);
     free(c);
     return 0;
 }
@@ -2030,9 +2055,13 @@ void bc_release(uint64_t h) {
             bc_dev *d = c->dev;
             if (c->submitted) d->vk.DeviceWaitIdle(d->dev);
             bc_cb_free_pools(d, c);
+            if (c->qpool) d->vk.DestroyQueryPool(d->dev, c->qpool, NULL);
+            free(c->qres);
+            free(c->qlabel);
             if (c->fence) d->vk.DestroyFence(d->dev, c->fence, NULL);
             if (c->cmd) d->vk.FreeCommandBuffers(d->dev, c->cmd_pool, 1, &c->cmd);
             if (c->cmd_pool) d->vk.DestroyCommandPool(d->dev, c->cmd_pool, NULL);
+            bc_dev_unref(d);
             free(c);
             return;
         }

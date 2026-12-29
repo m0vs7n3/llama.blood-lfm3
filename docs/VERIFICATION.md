@@ -21,7 +21,7 @@ bundled (LFM Open License v1.0).
 ## Build, static checks, scanner
 
 Clean clone at `0de17a5`; no local artifacts; `git status --short` clean after all runs.
-- `bash tools/build_vulkan.sh` (69 kernels) and `blood check`: PASS.
+- `bash tools/build_vulkan.sh` (65 kernels) and `blood check`: PASS.
 - `blood build bcpp.main --release -o bcpp` and `llama_blood_server.main -o llama-blood-server`: PASS.
 - `python3 tools/bullshit_scan.py --self-test`: `self-test OK (22 fixture findings)`.
 - `python3 tools/bullshit_scan.py . --check`: `findings=0 suppressed=13` (allowlist entries have
@@ -72,7 +72,7 @@ W3 at frozen `0de17a5` found and reported the prefix-cache defect: the second id
 Cause: `checkpoint_header`/`import_state` computed full-KV payload as `n_full * 2 * pos_bytes`
 (per-head) while `export_state` wrote each of `kv_heads` heads. Fixed by `78be03a
 fix(lfm3): include kv_heads in checkpoint full-KV payload size`; targeted W3 re-check on
-`2c516fa` (clean clone, `server_e2e_A.py`, official+Cyber) passed as above; scanner remained
+`2c516fa` (clean clone, external e2e harness, official+Cyber) passed as above; scanner remained
 `findings=0 suppressed=13`.
 
 ## Hygiene

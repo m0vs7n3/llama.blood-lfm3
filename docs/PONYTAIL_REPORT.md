@@ -3,8 +3,8 @@
 ## Provenance and method
 
 - Scope: git-tracked hand-written source and documentation in this repository.
-  W0 reference commit `b037f29`; final source-polish commit `11e9df0` (later
-  docs/CI-only commits do not change source counts).
+  W0 reference commit `b037f29`; prior source-fix ancestor `78be03a` (metrics
+  below reflect current working-tree counts after the `polish/A` review fixes).
 - LOC definition: physical lines in git-tracked `.blood`, `.c`, `.h`, `.cpp`,
   `.hpp`, `.m`, `.mm`, `.metal`, `.cu`, `.cuh`, `.comp`, `.inc`, `.glsl`, `.py`,
   `.sh` files plus `Makefile` and `CMakeLists.txt`, excluding generated,
@@ -12,7 +12,7 @@
   `src/vulkan/vulkan.h`, `docs/blood-ref/`, `docs/upstream/`, `bench/results/`,
   `tests/expected/`, `tests/prompts/`, `models/`, `build/`, `.blood/`).
 - Scanner scope: the mandated truth/hygiene gate `tools/bullshit_scan.py`
-  (601 LOC, 1 file) is counted separately. The primary table below is
+  (597 LOC, 1 file) is counted separately. The primary table below is
   product/tooling source at the source-polish commit excluding that audit tool;
   the scanner-inclusive row shows the complete final tree for transparency.
 - Duplicate/dead/documentation scan: git-tracked files at the same commits. Its
@@ -49,15 +49,15 @@ Cyber FP16, 20/20 for official with `--kv-q8`, and 17/20 for Cyber with
 
 ## Largest final files (W0 -> final)
 
-- `src/d1.blood`: 2,400 -> 2,377 LOC — d1-2B packed-set graph, validation,
+- `src/d1.blood`: 2,400 -> 2,398 LOC — d1-2B packed-set graph, validation,
   calibrated readouts and parsers; one cohesive module tied to oracle fixtures.
-- `src/vulkan_bridge.c`: 2,060 -> 2,046 LOC — complete `bc_*` Vulkan ABI,
+- `src/vulkan_bridge.c`: 2,060 -> 2,075 LOC — complete `bc_*` Vulkan ABI,
   loader and kernel contracts in one C translation unit.
 - `src/cpu_bridge.c`: 1,933 -> 1,916 LOC — scalar CPU reference kernels for
   parity and fallback builds.
-- `src/lfm3.blood`: 1,465 -> 1,416 LOC — LFM3 loader/graph, quantized KV,
+- `src/lfm3.blood`: 1,465 -> 1,428 LOC — LFM3 loader/graph, quantized KV,
   checkpoint export/import and BLAKE3 prefix cache.
-- `server/lfm3.blood`: 706 -> 692 LOC — LFM3 server request/streaming path.
+- `server/lfm3.blood`: 706 -> 704 LOC — LFM3 server request/streaming path.
 
 These files remain above the 1,500-line review threshold where noted; the
 rationale is recorded in `docs/ARCHITECTURE.md` and the scanner allowlist.

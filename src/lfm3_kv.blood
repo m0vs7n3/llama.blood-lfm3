@@ -64,6 +64,16 @@ pub fn lfm3_prefix_key(model_id: [u8; 32], tokens: [u32]) -> [u8; 32] {
     prev
 }
 
+/// Variant of `lfm3_prefix_key` that tags Q8_0 KV checkpoints separately from FP16.
+pub fn lfm3_prefix_key_kv(model_id: [u8; 32], tokens: [u32], kv_q8: bool) -> [u8; 32] {
+    let k = lfm3_prefix_key(model_id, tokens)
+    if !kv_q8 { return k }
+    let b: Vec<u8> = []
+    for x in k { b.push(x) }
+    for ch in std.bytes.of_str("kv_q8") { b.push(ch) }
+    std.hash.blake3(b)
+}
+
 priv fn ckv_path(dir: str, key: [u8; 32]) -> str {
     let full: Vec<u8> = []
     for x in key { full.push(x) }

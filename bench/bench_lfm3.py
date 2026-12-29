@@ -59,14 +59,19 @@ def run_once(args):
     pt = j.get("prompt_tokens", 0)
     prefill_ms = j.get("prefill_ms", 0)
     decode_ms = j.get("decode_ms", 0)
+    gen_tok = len(j.get("tokens", []))
+    timed_steps = max(gen_tok - 1, 0)
+    decode_tok_s = j.get("decode_tok_s")
+    if not decode_tok_s:
+        decode_tok_s = round(timed_steps * 1000.0 / decode_ms, 2) if decode_ms and timed_steps > 0 else None
     rec = {
         "prompt_tokens": pt,
-        "gen_tokens": len(j.get("tokens", [])),
+        "gen_tokens": gen_tok,
         "prefill_ms": prefill_ms,
         "decode_ms": decode_ms,
         "wall_ms": round(wall_ms, 3),
         "prefill_tok_s": round(pt * 1000.0 / prefill_ms, 2) if prefill_ms else None,
-        "decode_tok_s": round(args.n * 1000.0 / decode_ms, 2) if decode_ms else None,
+        "decode_tok_s": decode_tok_s,
         "cache": j.get("cache"),
         "tokens": j.get("tokens", []),
     }

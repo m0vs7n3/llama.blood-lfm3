@@ -228,7 +228,7 @@ pub fn d1_parse_number(raw: str, context: str, have_unit: bool, unit: str) -> Op
     // Attached suffix k/m/b/bn (only beside currency or a counted context).
     if mut_core.len() > 1 {
       let last = p_lower(mut_core.byte(mut_core.len() - 1))
-      if last == 107u8 || last == 109u8 || last == 98u8 {
+      if last == 107u8 || last == 109u8 || last == 98u8 || last == 110u8 {
         let tail = if mut_core.len() >= 2 && p_lower(mut_core.byte(mut_core.len() - 2)) == 98u8 && last == 110u8 { "bn" } else { mut_core[mut_core.len() - 1..mut_core.len()].clone() }
         let sc = p_scale(tail)
         if sc > 0.0 && (had_currency || p_has_counted(ctx)) {
@@ -238,6 +238,8 @@ pub fn d1_parse_number(raw: str, context: str, have_unit: bool, unit: str) -> Op
       }
     }
   }
+  // Strip typographic apostrophes before the ASCII digit/separator check.
+  mut_core = mut_core.replace("’", "")
   // Keep only digits, '.', ',', spaces and apostrophes.
   let digits: Vec<u8> = []
   for i in 0u64..mut_core.len() {
@@ -526,6 +528,7 @@ priv fn p_json_value(b: [u8], at0: u64, move path: str, mut out: Vec<D1JsonPath>
       let i2 = p_skip_ws(b, i)
       if i2 >= b.len() || b[i2] != 34u8 { return b.len() }
       let kend = p_skip_string(b, i2)
+      if kend <= i2 + 1 || kend > b.len() || b[kend - 1] != 34u8 { return b.len() }
       let rawk = text_from_bytes(b[i2 + 1..kend - 1])
       let key = p_json_unescape(rawk).replace("~", "~0").replace("/", "~1")
       let i3 = p_skip_ws(b, kend)
@@ -556,7 +559,9 @@ priv fn p_json_value(b: [u8], at0: u64, move path: str, mut out: Vec<D1JsonPath>
   }
   if c == 34u8 {
     let end = p_skip_string(b, at)
-    out.push(D1JsonPath { start: at + 1, end: end - 1, path: path })
+    if end > at + 1 && end <= b.len() && b[end - 1] == 34u8 {
+      out.push(D1JsonPath { start: at + 1, end: end - 1, path: path })
+    }
     return end
   }
   let i = at

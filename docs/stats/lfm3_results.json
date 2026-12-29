@@ -72,7 +72,7 @@
     "cyber_hello_n8_peak_anon": 48.5,
     "cyber_anon_rounded": 49,
     "longctx_4081_peak_rss": 1220.9,
-    "longctx_4081_peak_rss_rounded": 1224,
+    "longctx_4081_peak_rss_rounded": 1221,
     "ctx32768_fp16_peak_rss": 1560.8,
     "ctx32768_fp16_peak_rss_rounded": 1561,
     "ctx32768_kv_q8_peak_rss": 1372.9,
