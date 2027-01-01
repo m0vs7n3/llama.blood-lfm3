@@ -922,25 +922,31 @@ pub fn Lfm3Graph.checkpoint_header(gr: Lfm3Graph) -> Vec<u8> {
 /// Serializes the exact hybrid state: short-conv history, SWA rings, global KV up to `pos`, and pos.
 pub fn Lfm3Graph.export_state(gr: Lfm3Graph) -> Vec<u8> needs { GpuSys } fails { GpuError } {
     let c = gr.config
-    let header = gr.checkpoint_header()
-    let out: Vec<u8> = []
-    for b in header { out.push(b) }
+    let n_full: u32 = 0
+    let n_swa: u32 = 0
+    for ly in gr.layers {
+        if ly.kind == LFM3_FULL { n_full += 1 } else if ly.kind == LFM3_SWA { n_swa += 1 }
+    }
     let conv_bytes = c.layers.to_u64() * c.n_embd.to_u64() * (gr.conv_k - 1).to_u64() * 4
-    let conv: Vec<u8> = Vec.filled(conv_bytes, 0u8)
-    gr.conv_state.read(0, mut conv)?
-    for x in conv { out.push(x) }
     let swa_layer_bytes = lfm3_kv_layer_bytes(c, gr.swa_cap, gr.kv_q8)
-        for ly in gr.layers {
+    let payload_len = lfm3_ckpt_payload_bytes(c, n_full, n_swa, gr.swa_cap, gr.conv_k, gr.pos, gr.kv_q8)
+    let header = gr.checkpoint_header()
+    let out = std.bytes.Bytes.with_capacity(LFM3_CKPT_HEADER + payload_len)
+    out.push_bytes(header)
+    // One exact-size allocation; each GPU read lands directly at its final checkpoint offset.
+    out.resize(LFM3_CKPT_HEADER + payload_len, 0u8)
+    let at = LFM3_CKPT_HEADER
+    gr.conv_state.read(0, mut out.slice_mut(at, at + conv_bytes))?
+    at += conv_bytes
+    for ly in gr.layers {
         if ly.kind != LFM3_SWA { continue }
-        let part: Vec<u8> = Vec.filled(swa_layer_bytes, 0u8)
-        gr.swa_k.read(ly.cache_slot.to_u64() * swa_layer_bytes, mut part)?
-        for x in part { out.push(x) }
+        gr.swa_k.read(ly.cache_slot.to_u64() * swa_layer_bytes, mut out.slice_mut(at, at + swa_layer_bytes))?
+        at += swa_layer_bytes
     }
     for ly in gr.layers {
         if ly.kind != LFM3_SWA { continue }
-        let part: Vec<u8> = Vec.filled(swa_layer_bytes, 0u8)
-        gr.swa_v.read(ly.cache_slot.to_u64() * swa_layer_bytes, mut part)?
-        for x in part { out.push(x) }
+        gr.swa_v.read(ly.cache_slot.to_u64() * swa_layer_bytes, mut out.slice_mut(at, at + swa_layer_bytes))?
+        at += swa_layer_bytes
     }
     let full_layer_bytes = lfm3_kv_layer_bytes(c, gr.full_cap, gr.kv_q8)
     // Full KV is head-major (head h occupies its per-head stride of a layer): export each
@@ -951,21 +957,19 @@ pub fn Lfm3Graph.export_state(gr: Lfm3Graph) -> Vec<u8> needs { GpuSys } fails {
         for ly in gr.layers {
             if ly.kind != LFM3_FULL { continue }
             for h in 0u64..c.kv_heads.to_u64() {
-                let part: Vec<u8> = Vec.filled(pos_head_bytes, 0u8)
-                gr.full_k.read(ly.cache_slot.to_u64() * full_layer_bytes + h * head_stride_bytes, mut part)?
-                for x in part { out.push(x) }
+                gr.full_k.read(ly.cache_slot.to_u64() * full_layer_bytes + h * head_stride_bytes, mut out.slice_mut(at, at + pos_head_bytes))?
+                at += pos_head_bytes
             }
         }
         for ly in gr.layers {
             if ly.kind != LFM3_FULL { continue }
             for h in 0u64..c.kv_heads.to_u64() {
-                let part: Vec<u8> = Vec.filled(pos_head_bytes, 0u8)
-                gr.full_v.read(ly.cache_slot.to_u64() * full_layer_bytes + h * head_stride_bytes, mut part)?
-                for x in part { out.push(x) }
+                gr.full_v.read(ly.cache_slot.to_u64() * full_layer_bytes + h * head_stride_bytes, mut out.slice_mut(at, at + pos_head_bytes))?
+                at += pos_head_bytes
             }
         }
     }
-    out
+    out.into_vec()
 }
 
 /// Restores an exact checkpoint; the graph continues at the checkpoint's position.
@@ -1012,16 +1016,16 @@ pub fn Lfm3Graph.import_state(mut gr: Lfm3Graph, data: [u8]) needs { GpuSys } fa
     let expected = lfm3_ckpt_payload_bytes(c, n_full, n_swa, gr.swa_cap, gr.conv_k, pos, gr.kv_q8)
     if expected != payload_len { fail GpuError { message: "checkpoint payload size is inconsistent" } }
     let at = LFM3_CKPT_HEADER
-    gr.conv_state.write(0, data[at..at + conv_bytes].clone())?
+    gr.conv_state.write(0, data[at..at + conv_bytes])?
     at += conv_bytes
     for ly in gr.layers {
         if ly.kind != LFM3_SWA { continue }
-        gr.swa_k.write(ly.cache_slot.to_u64() * swa_layer_bytes, data[at..at + swa_layer_bytes].clone())?
+        gr.swa_k.write(ly.cache_slot.to_u64() * swa_layer_bytes, data[at..at + swa_layer_bytes])?
         at += swa_layer_bytes
     }
     for ly in gr.layers {
         if ly.kind != LFM3_SWA { continue }
-        gr.swa_v.write(ly.cache_slot.to_u64() * swa_layer_bytes, data[at..at + swa_layer_bytes].clone())?
+        gr.swa_v.write(ly.cache_slot.to_u64() * swa_layer_bytes, data[at..at + swa_layer_bytes])?
         at += swa_layer_bytes
     }
     let head_stride_bytes = lfm3_kv_head_stride_bytes(c, gr.full_cap, gr.kv_q8)
@@ -1030,14 +1034,14 @@ pub fn Lfm3Graph.import_state(mut gr: Lfm3Graph, data: [u8]) needs { GpuSys } fa
         for ly in gr.layers {
             if ly.kind != LFM3_FULL { continue }
             for h in 0u64..c.kv_heads.to_u64() {
-                gr.full_k.write(ly.cache_slot.to_u64() * full_layer_bytes + h * head_stride_bytes, data[at..at + pos_head_bytes].clone())?
+                gr.full_k.write(ly.cache_slot.to_u64() * full_layer_bytes + h * head_stride_bytes, data[at..at + pos_head_bytes])?
                 at += pos_head_bytes
             }
         }
         for ly in gr.layers {
             if ly.kind != LFM3_FULL { continue }
             for h in 0u64..c.kv_heads.to_u64() {
-                gr.full_v.write(ly.cache_slot.to_u64() * full_layer_bytes + h * head_stride_bytes, data[at..at + pos_head_bytes].clone())?
+                gr.full_v.write(ly.cache_slot.to_u64() * full_layer_bytes + h * head_stride_bytes, data[at..at + pos_head_bytes])?
                 at += pos_head_bytes
             }
         }
