@@ -159,3 +159,28 @@ Re-verified on Linux/aarch64 with the merged tree:
   remains unmeasured here and its committed branch evidence is recorded above).
 - `python3 tools/bullshit_scan.py --self-test`: `self-test OK (22 fixture findings)`;
   `python3 tools/bullshit_scan.py . --check`: `findings=0 suppressed=18`.
+
+## UX/DX pass (2027-01-01)
+
+CPU-only verification of the CLI/help, server API consistency, docs/benchmark and
+scanner changes on branch `improve/ux`:
+- `blood check`: ok.
+- `blood test src -k lfm3 -k d1 --release`: 18/18 PASS.
+- `blood test server -k "LFM3" --release`: 18/18 PASS (the prior 14 tests plus 4 new
+  tests covering chat/messages unsupported-parameter 400s and error codes,
+  `/v1/models/{id}` lookup/404, and path-based error envelopes).
+- `blood build bcpp.main --release -o bcpp` and
+  `blood build llama_blood_server.main --release -o llama-blood-server`: PASS.
+- `bash tools/build_vulkan.sh`: 65 kernels PASS.
+- `bash tests/check_cli_ux.sh`: `CLI UX PASS` (stdout `--help`/`help`/no-arg/version
+  exit 0, argv0-aware name, stderr usage errors exit 2, LFM3/d1/generate/agents/server
+  missing/invalid argument checks without GPU initialization).
+- `python3 -m py_compile` on 36 tracked Python files: PASS.
+- `python3 tools/bullshit_scan.py --self-test`: `self-test OK (22 fixture findings)`;
+  `python3 tools/bullshit_scan.py . --check`: `findings=0 suppressed=18`.
+- `python3 tests/check_v2_scripts.py`: `ok: v2 script safety tests`.
+
+No model weights or GPU were used in this pass, so live model generation and
+model-backed server e2e for the new `/v1/health`, `/v1/models/{id}` and stricter
+parameter validation were not re-run here; those routes reuse the existing request
+and engine paths verified above and in the earlier server e2e section.

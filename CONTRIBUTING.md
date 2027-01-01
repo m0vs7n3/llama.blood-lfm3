@@ -34,6 +34,7 @@ Fast checks (no weights, no GPU — also run in CI on `ubuntu-24.04` x86_64):
 blood check
 blood test src -k lfm3 -k d1 --release      # LFM3 + d1 unit tests
 blood test server -k "LFM3" --release       # LFM3 server tests
+bash tests/check_cli_ux.sh                  # CLI help/exit codes (after building bcpp/server)
 python3 -m py_compile $(git ls-files '*.py')
 python3 tools/bullshit_scan.py --self-test
 python3 tools/bullshit_scan.py . --check    # truth/hygiene/claim gate

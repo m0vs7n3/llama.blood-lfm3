@@ -7,6 +7,7 @@
 - [`D1_SPEC.md`](D1_SPEC.md) — d1-2B (LFM3-VL-2B) decision-model backbone, attention/packing semantics, answer readout, calibration, and JSON shapes.
 - [`VERIFICATION.md`](VERIFICATION.md) — build, unit test, parity, long-context, memory, benchmark, and server e2e verification evidence.
 - [`BULLSHIT_ALLOW.md`](BULLSHIT_ALLOW.md) — reviewed allowlist entries for `tools/bullshit_scan.py` (with reason, owner, and expiry).
+- [`../bench/README.md`](../bench/README.md) — current `bench_lfm3.py` commands, committed prompt fixtures, and legacy upstream bench files.
 
 ## Data and reference
 

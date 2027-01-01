@@ -71,6 +71,9 @@ jobs:
           blood build bcpp.main --release -o bcpp
           blood build llama_blood_server.main --release -o llama-blood-server
 
+      - name: CLI help and usage checks
+        run: bash tests/check_cli_ux.sh
+
       - name: Python syntax check
         run: git ls-files '*.py' | xargs python3 -m py_compile
 
