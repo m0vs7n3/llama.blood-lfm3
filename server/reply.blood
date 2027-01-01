@@ -3,7 +3,7 @@
 namespace llama_blood_server
 
 @derive(Copy, Eq)
-pub enum Api { OpenAi, Anthropic }
+pub enum Api { OpenAi, Anthropic, Completion, Response }
 
 /// Why a reply ended.
 pub enum Finish {
@@ -42,12 +42,23 @@ pub struct Reply {
     /// Anthropic: whether the open block is a thinking block.
     pub topen: bool
     pub out: std.bytes.Bytes
+    /// Responses SSE sequence number and output item bookkeeping.
+    pub seq: u64
+    pub items: u64
+    pub think_open: bool
+    pub think_index: u64
+    pub msg_open: bool
+    pub msg_index: u64
+    pub msg_n: u64
+    pub msg_text: str
+    pub item_lines: Vec<str>
 }
 
 pub fn Reply.new(api: Api, stream: bool, usage: bool, tag: str, model: str, created: i64, prompt_tokens: u64) -> Reply {
     Reply {
         api: api, stream: stream, usage: usage, tag: tag.clone(), model: model.clone(), created: created, prompt_tokens: prompt_tokens,
         made: 0, text: "", thinking: "", calls: [], n_calls: 0, blocks: 0, open: false, topen: false, out: std.bytes.Bytes.new(),
+        seq: 0, items: 0, think_open: false, think_index: 0, msg_open: false, msg_index: 0, msg_n: 0, msg_text: "", item_lines: [],
     }
 }
 
@@ -57,19 +68,21 @@ pub fn Reply.begin(mut r: Reply) {
     match r.api {
         .OpenAi => openai_begin(mut r)
         .Anthropic => anthropic_begin(mut r)
+        .Completion => openai_completion_begin(mut r)
+        .Response => openai_response_begin(mut r)
     }
 }
 
 pub fn Reply.event(mut r: Reply, ev: Ev) {
     match ev {
         .Text(s) => {
-            if !r.stream {
-                r.text.push(s)
-                return
-            }
+            r.text.push(s.clone())
+            if !r.stream { return }
             match r.api {
                 .OpenAi => openai_text(mut r, s)
                 .Anthropic => anthropic_text(mut r, s)
+                .Completion => openai_completion_text(mut r, s)
+                .Response => openai_response_text(mut r, s)
             }
         }
         .Think(s) => {
@@ -78,15 +91,29 @@ pub fn Reply.event(mut r: Reply, ev: Ev) {
             match r.api {
                 .OpenAi => openai_think(mut r, s)
                 .Anthropic => anthropic_think(mut r, s)
+                .Completion => {}
+                .Response => openai_response_think(mut r, s)
             }
         }
         .Call { name, args } => {
-            let prefix: str = if r.api == Api.OpenAi { "call_" } else { "toolu_" }
+            if r.api == Api.Completion {
+                let piece = "{\"name\":${quote(name)},\"arguments\":${quote(args)}}"
+                r.text.push(piece.clone())
+                if r.stream { openai_completion_text(mut r, piece) }
+                return
+            }
+            let prefix: str = if r.api == Api.Anthropic { "toolu_" } else { "call_" }
             let c = Call { id: "$prefix${r.tag}_${r.n_calls}", name: name.clone(), args: args.clone() }
+            if r.api == Api.Response {
+                if r.stream { openai_response_call(mut r, move c, r.n_calls) } else { r.calls.push(move c) }
+                r.n_calls += 1
+                return
+            }
             if r.stream {
                 match r.api {
                     .OpenAi => openai_call(mut r, c)
                     .Anthropic => anthropic_call(mut r, c)
+                    _ => {}
                 }
             } else {
                 r.calls.push(c)
@@ -101,6 +128,8 @@ pub fn Reply.end(mut r: Reply, why: Finish) {
     match r.api {
         .OpenAi => openai_end(mut r, why)
         .Anthropic => anthropic_end(mut r, why)
+        .Completion => openai_completion_end(mut r, why)
+        .Response => openai_response_end(mut r, why)
     }
 }
 
@@ -108,7 +137,7 @@ pub fn Reply.end(mut r: Reply, why: Finish) {
 pub fn error_json(api: Api, status: u16, message: str) -> str {
     let server = status >= 500
     match api {
-        .OpenAi => {
+        .OpenAi | .Completion | .Response => {
             let kind: str = if server { "server_error" } else { "invalid_request_error" }
             "{\"error\":{\"message\":${quote(message)},\"type\":\"$kind\",\"param\":null,\"code\":null}}"
         }

@@ -45,14 +45,7 @@ pub fn anthropic_ask(h: Host, v: std.json.Value, clock: u64, count: bool) -> Ask
 
 /// The OpenAI form of a tool, which is what the chat templates print.
 priv fn openai_tool(name: str, description: Option<std.json.Value>, schema: std.json.Value) -> std.json.Value {
-    let f = std.json.ObjectBuilder { keys: std.buf.new(), values: std.buf.new() }
-    f.push("name", std.json.Value.Str(name.clone()))
-    if description is .Some(d) { f.push("description", d) }
-    f.push("parameters", schema)
-    let t = std.json.ObjectBuilder { keys: std.buf.new(), values: std.buf.new() }
-    t.push("type", std.json.Value.Str("function"))
-    t.push("function", (move f).finish())
-    (move t).finish()
+    function_tool(name, description, schema)
 }
 
 /// One message can hold text, tool calls, and tool results. Results come before the text that follows them.

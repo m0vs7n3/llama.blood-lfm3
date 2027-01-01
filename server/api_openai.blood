@@ -46,6 +46,142 @@ pub fn openai_ask(h: Host, v: std.json.Value, clock: u64) -> Ask fails { Refused
     }
 }
 
+/// Checks a legacy `/v1/completions` request and builds its raw text prompt.
+pub fn openai_completion_ask(h: Host, v: std.json.Value, clock: u64) -> Ask fails { Refused } {
+    let .Some(p) = field(v, "prompt") else { fail bad("prompt is missing") }
+    let prompt: str = ""
+    if p.as_str() is .Some(s) {
+        prompt = s
+    } else if p.is_array() {
+        fail bad("prompt arrays are not supported, send one string prompt")
+    } else {
+        fail bad("prompt must be a string")
+    }
+    if opt_bool(v, "echo")? { fail bad("echo is not supported") }
+    if field(v, "logprobs") is .Some(_) { fail bad("logprobs is not supported") }
+    if field(v, "suffix") is .Some(_) { fail bad("suffix is not supported") }
+    if field(v, "tools") is .Some(_) || field(v, "functions") is .Some(_) { fail bad("tools are not supported on /v1/completions") }
+    if opt_count(v, "n")? > 1 { fail bad("n above 1 is not supported") }
+    if opt_count(v, "best_of")? > 1 { fail bad("best_of above 1 is not supported") }
+    let max = opt_count(v, "max_tokens")?
+    let usage = false
+    if field(v, "stream_options") is .Some(o) { usage = opt_bool(o, "include_usage")? }
+    Ask {
+        prompt: text_prompt(h, prompt)?,
+        max_tokens: max,
+        sp: sampling(v, clock, sampling_defaults(h))?,
+        stops: stop_list(v, "stop")?,
+        stream: opt_bool(v, "stream")?,
+        usage: usage,
+        tools: ToolStyle.Off,
+        names: [],
+        enable_thinking: false,
+    }
+}
+
+/// Text of a Responses `content` value: a string, null, or a list of text parts.
+priv fn response_text(content: std.json.Value) -> str fails { Refused } {
+    if content.is_null() { return "" }
+    if content.as_str() is .Some(s) { return s }
+    if !content.is_array() { fail bad("content must be a string or a list of parts") }
+    let out: str = ""
+    for i in 0u64..content.len() {
+        let .Some(p) = content.at_view(i) else { break }
+        let kind = need_str(p, "type")?
+        if kind != "input_text" && kind != "output_text" && kind != "text" {
+            fail bad("content of type $kind is not supported, only input_text, output_text, and text")
+        }
+        if i > 0 { out.push("\n") }
+        out.push(need_str(p, "text")?)
+    }
+    out
+}
+
+/// One message object in a Responses `input` array.
+priv fn response_input_item(h: Host, item: std.json.Value, mut msgs: Vec<bcpp.ChatMsg>) fails { Refused } {
+    if !item.is_object() { fail bad("input items must be message objects") }
+    if field(item, "type") is .Some(tv) {
+        let .Some(ts) = tv.as_str() else { fail bad("input item type must be a string") }
+        if ts != "message" { fail bad("input item of type $ts is not supported") }
+    }
+    let role = need_str(item, "role")?
+    let text: str = ""
+    if field(item, "content") is .Some(c) { text = response_text(c)? }
+    match role {
+        "system" | "developer" => msgs.push(bcpp.ChatMsg { role: bcpp.ChatRole.System, text: text })
+        "user" => msgs.push(bcpp.ChatMsg { role: bcpp.ChatRole.User, text: text })
+        "assistant" => msgs.push(bcpp.ChatMsg { role: bcpp.ChatRole.Assistant, text: old_reply(h, text) })
+        _ => fail bad("unknown message role $role")
+    }
+}
+
+/// Checks a `/v1/responses` request and builds its prompt.
+pub fn openai_response_ask(h: Host, v: std.json.Value, clock: u64) -> Ask fails { Refused } {
+    if field(v, "previous_response_id") is .Some(_) { fail bad("previous_response_id is not supported, the server is stateless") }
+    if field(v, "conversation") is .Some(_) { fail bad("conversation is not supported, the server is stateless") }
+    if opt_bool(v, "background")? { fail bad("background is not supported") }
+    let msgs: Vec<bcpp.ChatMsg> = []
+    if field(v, "instructions") is .Some(x) {
+        let .Some(s) = x.as_str() else { fail bad("instructions must be a string") }
+        if !s.is_empty() { msgs.push(bcpp.ChatMsg { role: bcpp.ChatRole.System, text: s }) }
+    }
+    let .Some(inp) = field(v, "input") else { fail bad("input is missing") }
+    if inp.as_str() is .Some(s) {
+        if s.is_empty() { fail bad("input must not be empty") }
+        msgs.push(bcpp.ChatMsg { role: bcpp.ChatRole.User, text: s })
+    } else if inp.is_array() {
+        if inp.len() == 0 { fail bad("input must not be empty") }
+        for i in 0u64..inp.len() {
+            let .Some(item) = inp.at_view(i) else { break }
+            response_input_item(h, item, mut msgs)?
+        }
+    } else {
+        fail bad("input must be a string or a list of message objects")
+    }
+    if field(v, "reasoning") is .Some(r) {
+        if !r.is_object() { fail bad("reasoning must be an object") }
+    }
+    let off = false
+    if field(v, "tool_choice") is .Some(c) {
+        let .Some(s) = c.as_str() else { fail bad("tool_choice must be auto or none") }
+        if s == "none" { off = true } else if s != "auto" { fail bad("tool_choice must be auto or none") }
+    }
+    let tools: Vec<std.json.Value> = []
+    let names: Vec<str> = []
+    if field(v, "tools") is .Some(list) {
+        if !list.is_array() { fail bad("tools must be a list") }
+        for i in 0u64..list.len() {
+            let .Some(t) = list.at_view(i) else { break }
+            let kind = need_str(t, "type")?
+            if kind != "function" { fail bad("only function tools are supported") }
+            let name = need_str(t, "name")?
+            let schema: std.json.Value = std.json.Value.Null
+            if field(t, "parameters") is .Some(p) {
+                schema = p
+            } else {
+                schema = std.json.Value.parse("{\"type\": \"object\"}") catch { std.json.Bad { .. } => fail bad("could not build the default tool schema") }
+            }
+            if off { continue }
+            names.push(name.clone())
+            tools.push(function_tool(name, field(t, "description"), schema))
+        }
+    }
+    let max = opt_count(v, "max_output_tokens")?
+    if max == 0 { max = opt_count(v, "max_tokens")? }
+    let quick = h.no_think
+    Ask {
+        prompt: build_prompt(h, msgs, tools, quick)?,
+        max_tokens: max,
+        sp: sampling(v, clock, sampling_defaults(h))?,
+        stops: stop_list(v, "stop")?,
+        stream: opt_bool(v, "stream")?,
+        usage: false,
+        tools: tool_style(h.style, tools.len()),
+        names: names,
+        enable_thinking: !quick,
+    }
+}
+
 priv fn openai_message(h: Host, m: std.json.Value) -> bcpp.ChatMsg fails { Refused } {
     let role = need_str(m, "role")?
     let text: str = ""
@@ -123,4 +259,226 @@ priv fn openai_end(mut r: Reply, why: Finish) {
     let content: str = if r.text.is_empty() && r.n_calls > 0 { "null" } else { quote(r.text) }
     let think_field: str = if r.thinking.is_empty() { "" } else { ",\"reasoning_content\":${quote(r.thinking)}" }
     r.out.push_str("{\"id\":\"chatcmpl-${r.tag}\",\"object\":\"chat.completion\",\"created\":${r.created},\"model\":${quote(r.model)},\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":$content$think_field$calls},\"logprobs\":null,\"finish_reason\":\"$reason\"}],\"usage\":$usage}")
+}
+
+priv fn completion_chunk(mut r: Reply, text: str, finish: str) {
+    r.out.push_str("data: {\"id\":\"cmpl-${r.tag}\",\"object\":\"text_completion\",\"created\":${r.created},\"model\":${quote(r.model)},\"choices\":[{\"text\":${quote(text)},\"index\":0,\"logprobs\":null,\"finish_reason\":$finish}]}\n\n")
+}
+
+priv fn completion_usage_chunk(mut r: Reply, usage: str) {
+    r.out.push_str("data: {\"id\":\"cmpl-${r.tag}\",\"object\":\"text_completion\",\"created\":${r.created},\"model\":${quote(r.model)},\"choices\":[],\"usage\":$usage}\n\n")
+}
+
+priv fn openai_completion_begin(mut r: Reply) {
+    if r.stream { completion_chunk(mut r, "", "null") }
+}
+
+priv fn openai_completion_text(mut r: Reply, s: str) {
+    if r.stream { completion_chunk(mut r, s, "null") }
+}
+
+priv fn openai_completion_end(mut r: Reply, why: Finish) {
+    let reason: str = match why {
+        .Stop | .StopString(_) => "stop",
+        .Length => "length",
+        .Error(message) => {
+            let e = error_json(Api.Completion, 500, message)
+            r.out.push_str(if r.stream { "data: $e\n\ndata: [DONE]\n\n" } else { e })
+            return
+        }
+    }
+    let usage = "{\"prompt_tokens\":${r.prompt_tokens},\"completion_tokens\":${r.made},\"total_tokens\":${r.prompt_tokens + r.made}}"
+    if r.stream {
+        completion_chunk(mut r, "", "\"$reason\"")
+        if r.usage { completion_usage_chunk(mut r, usage) }
+        r.out.push_str("data: [DONE]\n\n")
+        return
+    }
+    r.out.push_str("{\"id\":\"cmpl-${r.tag}\",\"object\":\"text_completion\",\"created\":${r.created},\"model\":${quote(r.model)},\"choices\":[{\"text\":${quote(r.text)},\"index\":0,\"logprobs\":null,\"finish_reason\":\"$reason\"}],\"usage\":$usage}")
+}
+
+priv fn response_usage(r: Reply) -> str {
+    "{\"input_tokens\":${r.prompt_tokens},\"output_tokens\":${r.made},\"total_tokens\":${r.prompt_tokens + r.made}}"
+}
+
+priv fn response_envelope(r: Reply, status: str, output: str, usage: str, incomplete: str) -> str {
+    "{\"id\":\"resp_${r.tag}\",\"object\":\"response\",\"created_at\":${r.created},\"status\":\"$status\",\"error\":null,\"incomplete_details\":$incomplete,\"model\":${quote(r.model)},\"output\":[$output],\"usage\":$usage}"
+}
+
+priv fn response_reasoning_item(id: str, text: str, status: str, summary: bool) -> str {
+    let sum: str = if summary { "[{\"type\":\"summary_text\",\"text\":${quote(text)}}]" } else { "[]" }
+    "{\"id\":${quote(id)},\"type\":\"reasoning\",\"status\":${quote(status)},\"summary\":$sum}"
+}
+
+priv fn response_message_item(id: str, text: str, status: str, full: bool) -> str {
+    let content: str = if full { "[{\"type\":\"output_text\",\"text\":${quote(text)},\"annotations\":[]}]" } else { "[]" }
+    "{\"id\":${quote(id)},\"type\":\"message\",\"status\":${quote(status)},\"role\":\"assistant\",\"content\":$content}"
+}
+
+priv fn response_call_item(id: str, call_id: str, name: str, args: str, status: str) -> str {
+    "{\"id\":${quote(id)},\"type\":\"function_call\",\"status\":${quote(status)},\"call_id\":${quote(call_id)},\"name\":${quote(name)},\"arguments\":${quote(args)}}"
+}
+
+priv fn response_event(mut r: Reply, kind: str, rest: str) {
+    r.out.push_str("event: $kind\ndata: {\"type\":\"$kind\",\"sequence_number\":${r.seq},$rest}\n\n")
+    r.seq += 1
+}
+
+priv fn openai_response_begin(mut r: Reply) {
+    if !r.stream { return }
+    let env = response_envelope(r, "in_progress", "", "null", "null")
+    response_event(mut r, "response.created", "\"response\":$env")
+    let env2 = response_envelope(r, "in_progress", "", "null", "null")
+    response_event(mut r, "response.in_progress", "\"response\":$env2")
+}
+
+priv fn response_close_think(mut r: Reply) {
+    if !r.think_open { return }
+    let idx = r.think_index
+    let id = "rs_${r.tag}"
+    let text = r.thinking.clone()
+    response_event(mut r, "response.reasoning_summary_text.done", "\"item_id\":${quote(id)},\"output_index\":$idx,\"summary_index\":0,\"text\":${quote(text)}")
+    response_event(mut r, "response.reasoning_summary_part.done", "\"item_id\":${quote(id)},\"output_index\":$idx,\"summary_index\":0,\"part\":{\"type\":\"summary_text\",\"text\":${quote(text)}}")
+    let item = response_reasoning_item(id, text, "completed", true)
+    response_event(mut r, "response.output_item.done", "\"output_index\":$idx,\"item\":$item")
+    r.item_lines.push(item)
+    r.think_open = false
+}
+
+priv fn openai_response_think(mut r: Reply, s: str) {
+    if !r.stream { return }
+    if !r.think_open {
+        let idx = r.items
+        r.items += 1
+        r.think_index = idx
+        r.think_open = true
+        let id = "rs_${r.tag}"
+        let item = response_reasoning_item(id, "", "in_progress", false)
+        response_event(mut r, "response.output_item.added", "\"output_index\":$idx,\"item\":$item")
+        response_event(mut r, "response.reasoning_summary_part.added", "\"item_id\":${quote(id)},\"output_index\":$idx,\"summary_index\":0,\"part\":{\"type\":\"summary_text\",\"text\":\"\"}")
+    }
+    let idx = r.think_index
+    let id = "rs_${r.tag}"
+    response_event(mut r, "response.reasoning_summary_text.delta", "\"item_id\":${quote(id)},\"output_index\":$idx,\"summary_index\":0,\"delta\":${quote(s)}")
+}
+
+priv fn response_msg_id(r: Reply) -> str {
+    if r.msg_n <= 1 { "msg_${r.tag}" } else { "msg_${r.tag}_${r.msg_n}" }
+}
+
+priv fn response_open_msg(mut r: Reply) {
+    if r.msg_open { return }
+    let idx = r.items
+    r.items += 1
+    r.msg_n += 1
+    r.msg_index = idx
+    r.msg_open = true
+    r.msg_text = ""
+    let id = response_msg_id(r)
+    let item = response_message_item(id, "", "in_progress", false)
+    response_event(mut r, "response.output_item.added", "\"output_index\":$idx,\"item\":$item")
+    response_event(mut r, "response.content_part.added", "\"item_id\":${quote(id)},\"output_index\":$idx,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}")
+}
+
+priv fn response_close_msg(mut r: Reply) {
+    if !r.msg_open { return }
+    let idx = r.msg_index
+    let id = response_msg_id(r)
+    let text = r.msg_text.clone()
+    response_event(mut r, "response.output_text.done", "\"item_id\":${quote(id)},\"output_index\":$idx,\"content_index\":0,\"text\":${quote(text)}")
+    response_event(mut r, "response.content_part.done", "\"item_id\":${quote(id)},\"output_index\":$idx,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":${quote(text)},\"annotations\":[]}")
+    let item = response_message_item(id, text, "completed", true)
+    response_event(mut r, "response.output_item.done", "\"output_index\":$idx,\"item\":$item")
+    r.item_lines.push(item)
+    r.msg_open = false
+    r.msg_text = ""
+}
+
+priv fn openai_response_text(mut r: Reply, s: str) {
+    if !r.stream { return }
+    response_close_think(mut r)
+    response_open_msg(mut r)
+    r.msg_text.push(s.clone())
+    let idx = r.msg_index
+    let id = response_msg_id(r)
+    response_event(mut r, "response.output_text.delta", "\"item_id\":${quote(id)},\"output_index\":$idx,\"content_index\":0,\"delta\":${quote(s)}")
+}
+
+priv fn openai_response_call(mut r: Reply, move c: Call, n: u64) {
+    if !r.stream { r.calls.push(move c); return }
+    response_close_think(mut r)
+    response_close_msg(mut r)
+    let idx = r.items
+    r.items += 1
+    let id = "fc_${r.tag}_$n"
+    let call_id = c.id.clone()
+    let name = c.name.clone()
+    let args = c.args.clone()
+    r.calls.push(move c)
+    let added = response_call_item(id, call_id, name, "", "in_progress")
+    response_event(mut r, "response.output_item.added", "\"output_index\":$idx,\"item\":$added")
+    response_event(mut r, "response.function_call_arguments.delta", "\"item_id\":${quote(id)},\"output_index\":$idx,\"delta\":${quote(args)}")
+    response_event(mut r, "response.function_call_arguments.done", "\"item_id\":${quote(id)},\"output_index\":$idx,\"name\":${quote(name)},\"arguments\":${quote(args)}")
+    let item = response_call_item(id, call_id, name, args, "completed")
+    response_event(mut r, "response.output_item.done", "\"output_index\":$idx,\"item\":$item")
+    r.item_lines.push(item)
+}
+
+priv fn response_output(r: Reply) -> str {
+    let out: str = ""
+    let n: u64 = 0
+    if !r.thinking.is_empty() {
+        out.push(response_reasoning_item("rs_${r.tag}", r.thinking, "completed", true))
+        n += 1
+    }
+    if !r.text.is_empty() || r.calls.len() == 0 {
+        if n > 0 { out.push(",") }
+        out.push(response_message_item("msg_${r.tag}", r.text, "completed", true))
+        n += 1
+    }
+    for i in 0u64..r.calls.len() {
+        if n > 0 { out.push(",") }
+        let c = r.calls[i]
+        out.push(response_call_item("fc_${r.tag}_$i", "call_${r.tag}_$i", c.name, c.args, "completed"))
+        n += 1
+    }
+    out
+}
+
+priv fn openai_response_end(mut r: Reply, why: Finish) {
+    let status: str = "completed"
+    let incomplete: str = "null"
+    let final: str = "response.completed"
+    match why {
+        .Stop | .StopString(_) => {}
+        .Length => {
+            status = "incomplete"
+            incomplete = "{\"reason\":\"max_output_tokens\"}"
+            final = "response.incomplete"
+        }
+        .Error(message) => {
+            let e = error_json(Api.Response, 500, message)
+            r.out.push_str(if r.stream { "event: error\ndata: $e\n\n" } else { e })
+            return
+        }
+    }
+    let usage = response_usage(r)
+    if r.stream {
+        response_close_think(mut r)
+        response_close_msg(mut r)
+        if r.msg_n == 0 && r.calls.len() == 0 {
+            response_open_msg(mut r)
+            response_close_msg(mut r)
+        }
+        let output: str = ""
+        for i in 0u64..r.item_lines.len() {
+            if i > 0 { output.push(",") }
+            output.push(r.item_lines[i].clone())
+        }
+        let env = response_envelope(r, status, output, usage, incomplete)
+        response_event(mut r, final, "\"response\":$env")
+        return
+    }
+    let output = response_output(r)
+    r.out.push_str(response_envelope(r, status, output, usage, incomplete))
 }

@@ -6,9 +6,11 @@ priv const R_MODELS: u32 = 1
 priv const R_CHAT: u32 = 2
 priv const R_MESSAGES: u32 = 3
 priv const R_COUNT: u32 = 4
+priv const R_COMPLETIONS: u32 = 5
+priv const R_RESPONSES: u32 = 6
 /// OPTIONS on each path, from this id up. Every route needs its own id.
-priv const R_PREFLIGHT: u32 = 5
-priv const PREFLIGHTS: u32 = 4
+priv const R_PREFLIGHT: u32 = 7
+priv const PREFLIGHTS: u32 = 6
 
 /// Who may talk to the server.
 pub struct Access {
@@ -39,7 +41,12 @@ priv fn refuse_request(a: Access, req: http.Request) -> Option<Refused> {
     refuse(a, req.header("host"), req.header("origin"), req.method() is .Post, req.header("content-type"))
 }
 
-priv fn api_of(route: u32) -> Api { if route == R_MESSAGES || route == R_COUNT { Api.Anthropic } else { Api.OpenAi } }
+priv fn api_of(route: u32) -> Api {
+    if route == R_MESSAGES || route == R_COUNT { Api.Anthropic }
+    else if route == R_COMPLETIONS { Api.Completion }
+    else if route == R_RESPONSES { Api.Response }
+    else { Api.OpenAi }
+}
 
 priv fn json(status: u16, body: str) -> http.Response { http.Response.text(status, body.clone()).with_content_type("application/json") }
 
@@ -65,7 +72,10 @@ priv fn stream_head(stream: bool, origin: Option<str>) -> http.ResponseHead {
 priv fn ask(en: Engine, route: u32, body: [u8]) -> Ask fails { Refused } {
     let v = parse_body(body)?
     let clock = std.perf.now_ns()
-    if route == R_CHAT { openai_ask(en.host, v, clock)? } else { anthropic_ask(en.host, v, clock, route == R_COUNT)? }
+    if route == R_CHAT { openai_ask(en.host, v, clock)? }
+    else if route == R_COMPLETIONS { openai_completion_ask(en.host, v, clock)? }
+    else if route == R_RESPONSES { openai_response_ask(en.host, v, clock)? }
+    else { anthropic_ask(en.host, v, clock, route == R_COUNT)? }
 }
 
 priv fn answer(mut en: Engine, meta: http.RequestMeta, req: http.Request, created: i64) -> http.Outcome {
@@ -75,7 +85,7 @@ priv fn answer(mut en: Engine, meta: http.RequestMeta, req: http.Request, create
         R_HEALTH => json(200, "{\"status\":\"ok\",\"active\":${en.count(Phase.Running)},\"queued\":${en.count(Phase.Waiting)},\"steps\":${en.steps}}")
         R_MODELS => json(200, "{\"object\":\"list\",\"data\":[{\"id\":${quote(en.host.model)},\"object\":\"model\",\"created\":$created,\"owned_by\":\"local\"}]}")
         r if r >= R_PREFLIGHT && r < R_PREFLIGHT + PREFLIGHTS => http.Response.no_content().with_header("Access-Control-Allow-Methods", "GET, POST").with_header("Access-Control-Allow-Headers", req.header("access-control-request-headers") ?? "content-type")
-        R_CHAT | R_MESSAGES | R_COUNT => try {
+        R_CHAT | R_MESSAGES | R_COUNT | R_COMPLETIONS | R_RESPONSES => try {
             let a = ask(en, route, req.body_bytes())?
             if route == R_COUNT {
                 json(200, "{\"input_tokens\":${a.prompt.len()}}")
@@ -104,8 +114,10 @@ pub layer Server(state: std.sync.Shared<std.sync.Mutex<Engine>>, access: Access,
         b.add(.Post, "/v1/chat/completions", R_CHAT)?
         b.add(.Post, "/v1/messages", R_MESSAGES)?
         b.add(.Post, "/v1/messages/count_tokens", R_COUNT)?
+        b.add(.Post, "/v1/completions", R_COMPLETIONS)?
+        b.add(.Post, "/v1/responses", R_RESPONSES)?
         let id = R_PREFLIGHT
-        for p in ["/v1/models", "/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens"] {
+        for p in ["/v1/models", "/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens", "/v1/completions", "/v1/responses"] {
             b.add(.Options, p, id)?
             id += 1
         }

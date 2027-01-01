@@ -115,19 +115,69 @@ tokens also match the llama.cpp oracle). Additional current-build measurements:
 
 ## Server
 
-`llama-blood-server MODEL --port 18093 [--ctx 4096] [--no-think]` serves LFM3 and Cyber:
-OpenAI `/v1/chat/completions` and Anthropic `/v1/messages`, incremental SSE streaming,
-`reasoning_content` / Anthropic `thinking` blocks, prefix-cache reuse across requests
-(token-identical to a fresh prefill), `/v1/models`, `/health` with
-`architecture, model, ctx, kv_bytes, active, queued, steps, prefix_cache_hits,
-prefix_cache_tokens`.
+`llama-blood-server MODEL --port 18093 [--ctx 4096] [--no-think]` serves LFM3 and Cyber
+(and the generic Llama/Qwen path) with:
+- `GET /health`, `GET /v1/models` (unchanged single-model list), `OPTIONS` preflight on
+  every API path.
+- `POST /v1/chat/completions`, `POST /v1/messages`, `POST /v1/messages/count_tokens`:
+  existing OpenAI/Anthropic routes, SSE streaming, `reasoning_content` / Anthropic
+  `thinking` blocks, tool calls, and LFM3 prefix-cache reuse (token-identical to a fresh
+  prefill). `/health` reports `architecture, model, ctx, kv_bytes, active, queued, steps,
+  prefix_cache_hits, prefix_cache_tokens`.
+- `POST /v1/completions` (legacy OpenAI text completions): JSON `prompt` (string only;
+  array prompts are rejected with 400), `max_tokens`, `temperature`, `top_p`, `top_k`,
+  `min_p`, `repeat_penalty`, `seed`, `stop`, `stream`, `stream_options.include_usage`.
+  Rejects `echo` true, `logprobs`, `suffix`, `tools`/`functions`, `n > 1`, and
+  `best_of > 1` with a 400 OpenAI error object. The prompt is tokenized as raw text with
+  the tokenizer's `add_bos` rule (no chat template; LFM3 thinking prefill is off).
+  Non-stream response: `{"id":"cmpl-TAG","object":"text_completion","created":...,
+  "model":...,"choices":[{"text":...,"index":0,"logprobs":null,
+  "finish_reason":"stop"|"length"}],"usage":{"prompt_tokens", "completion_tokens",
+  "total_tokens"}}`. Streaming SSE: opening empty `text_completion` chunk, per-piece
+  `text_completion` chunks, a final empty-text chunk with `finish_reason`, an empty-
+  `choices` usage chunk when `include_usage` is true, then `data: [DONE]`. A raw prompt
+  that makes the model emit a parsed tool call is returned as visible JSON text because
+  tools are refused on this route.
+- `POST /v1/responses` (OpenAI Responses subset): JSON `input` (string or array of
+  message objects; roles `system`/`developer`/`user`/`assistant`; content string or
+  parts with type `input_text`, `output_text`, or `text`), optional `instructions`
+  (prepended system message), `max_output_tokens` (falls back to `max_tokens`),
+  `temperature`, `top_p`, `top_k`, `min_p`, `repeat_penalty`, `seed`, `stop`, `stream`,
+  and flat `tools` (`{"type":"function","name":...,"description":...,"parameters":...}`)
+  with `tool_choice` `"auto"` or `"none"`. Rejects `previous_response_id`,
+  `conversation`, `background:true`, non-function tools, tool-choice objects, and other
+  input item/content types with 400. `reasoning` must be an object if present but does
+  not change thinking; use `--no-think` for that. Tool prompts reuse the chat tool path.
+  Non-stream response: `{"id":"resp_TAG","object":"response","created_at":...,
+  "status":"completed","error":null,"incomplete_details":null,"model":...,
+  "output":[...],"usage":{"input_tokens","output_tokens","total_tokens"}}`; `status`
+  becomes `"incomplete"` with `incomplete_details:{"reason":"max_output_tokens"}` on a
+  length stop. `output` contains a reasoning item
+  `{"id":"rs_TAG","type":"reasoning","status":"completed","summary":[{"type":
+  "summary_text","text":<thinking>}]}` when thinking is non-empty, a message item
+  `{"id":"msg_TAG","type":"message","status":"completed","role":"assistant",
+  "content":[{"type":"output_text","text":<reply>,"annotations":[]}]}` (present even
+  when empty unless function calls are the only output), and `function_call` items for
+  parsed tool calls. Streaming SSE uses `event: <type>` + `data:` JSON with `type` and
+  increasing `sequence_number`: `response.created`, `response.in_progress`, reasoning
+  events (`response.output_item.added`, `response.reasoning_summary_part.added`,
+  `response.reasoning_summary_text.delta`, `response.reasoning_summary_text.done`,
+  `response.reasoning_summary_part.done`, `response.output_item.done`), message events
+  (`response.output_item.added`, `response.content_part.added`,
+  `response.output_text.delta`, `response.output_text.done`,
+  `response.content_part.done`, `response.output_item.done`), function-call events
+  (`response.output_item.added`, `response.function_call_arguments.delta`,
+  `response.function_call_arguments.done`, `response.output_item.done`), and ends with
+  `response.completed` (`response.incomplete` on length); there is no `data: [DONE]`
+  sentinel. Stream failures emit an `error` event with the OpenAI error object. All
+  routes share the existing 400 error object shape (`code`/`param` null).
 
 ## Verification
 
 ```sh
 blood check
-blood test src -k lfm3 -k d1 --release      # 15/15
-blood test server -k "LFM3" --release       # 7/7
+blood test src -k lfm3 -k d1 --release      # 16/16
+blood test server -k "LFM3" --release       # 14/14
 python3 tests/check_lfm3_parity.py MODEL BIN --oracle tests/oracle/oracle_official_g10.json
 python3 tests/check_lfm3_chat_oracle.py CYBER_MODEL BIN
 python3 tests/check_lfm3_template_crosscheck.py MODEL BIN

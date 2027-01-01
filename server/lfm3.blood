@@ -13,8 +13,10 @@ priv const LF_MODELS: u32 = 1
 priv const LF_CHAT: u32 = 2
 priv const LF_MESSAGES: u32 = 3
 priv const LF_COUNT: u32 = 4
-priv const LF_PREFLIGHT: u32 = 5
-priv const LF_PREFLIGHTS: u32 = 4
+priv const LF_COMPLETIONS: u32 = 5
+priv const LF_RESPONSES: u32 = 6
+priv const LF_PREFLIGHT: u32 = 7
+priv const LF_PREFLIGHTS: u32 = 6
 
 priv const LF_THINK_OPEN: str = "<think>"
 priv const LF_THINK_CLOSE: str = "</think>"
@@ -596,7 +598,10 @@ priv fn lfm3_json(status: u16, body: str) -> http.Response {
 }
 
 priv fn lfm3_api_of(route: u32) -> Api {
-    if route == LF_MESSAGES || route == LF_COUNT { Api.Anthropic } else { Api.OpenAi }
+    if route == LF_MESSAGES || route == LF_COUNT { Api.Anthropic }
+    else if route == LF_COMPLETIONS { Api.Completion }
+    else if route == LF_RESPONSES { Api.Response }
+    else { Api.OpenAi }
 }
 
 priv fn lfm3_refusal(route: u32, r: Refused) -> http.Response {
@@ -625,10 +630,13 @@ priv fn lfm3_answer(mut en: Lfm3Engine, meta: http.RequestMeta, req: http.Reques
         LF_HEALTH => lfm3_json(200, "{\"status\":\"ok\",\"architecture\":\"lfm3\",\"model\":${quote(en.host.model)},\"ctx\":${en.host.ctx},\"kv_bytes\":${en.kv_bytes},\"active\":${en.count(Phase.Running)},\"queued\":${en.count(Phase.Waiting)},\"steps\":${en.steps},\"prefix_cache_hits\":${en.cache_hits},\"prefix_cache_tokens\":${en.cache_tokens}}")
         LF_MODELS => lfm3_json(200, "{\"object\":\"list\",\"data\":[{\"id\":${quote(en.host.model)},\"object\":\"model\",\"created\":$created,\"owned_by\":\"local\"}]}")
         r if r >= LF_PREFLIGHT && r < LF_PREFLIGHT + LF_PREFLIGHTS => http.Response.no_content().with_header("Access-Control-Allow-Methods", "GET, POST").with_header("Access-Control-Allow-Headers", req.header("access-control-request-headers") ?? "content-type")
-        LF_CHAT | LF_MESSAGES | LF_COUNT => try {
+        LF_CHAT | LF_MESSAGES | LF_COUNT | LF_COMPLETIONS | LF_RESPONSES => try {
             let v = parse_body(req.body_bytes())?
             let clock = std.perf.now_ns()
-            let a = if route == LF_CHAT { openai_ask(en.host, v, clock)? } else { anthropic_ask(en.host, v, clock, route == LF_COUNT)? }
+            let a = if route == LF_CHAT { openai_ask(en.host, v, clock)? }
+                else if route == LF_COMPLETIONS { openai_completion_ask(en.host, v, clock)? }
+                else if route == LF_RESPONSES { openai_response_ask(en.host, v, clock)? }
+                else { anthropic_ask(en.host, v, clock, route == LF_COUNT)? }
             if route == LF_COUNT {
                 lfm3_json(200, "{\"input_tokens\":${a.prompt.len()}}")
             } else {
@@ -662,8 +670,10 @@ pub layer ServerLfm3(state: std.sync.Shared<std.sync.Mutex<Lfm3Engine>>, access:
         b.add(.Post, "/v1/chat/completions", LF_CHAT)?
         b.add(.Post, "/v1/messages", LF_MESSAGES)?
         b.add(.Post, "/v1/messages/count_tokens", LF_COUNT)?
+        b.add(.Post, "/v1/completions", LF_COMPLETIONS)?
+        b.add(.Post, "/v1/responses", LF_RESPONSES)?
         let id = LF_PREFLIGHT
-        for p in ["/v1/models", "/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens"] {
+        for p in ["/v1/models", "/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens", "/v1/completions", "/v1/responses"] {
             b.add(.Options, p, id)?
             id += 1
         }
