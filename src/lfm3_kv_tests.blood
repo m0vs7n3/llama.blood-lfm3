@@ -68,3 +68,112 @@ pub test "lfm3 cache saves, verifies, and rejects tampering" {
         assert !(std.sys.Fs.exists(path)?)
     }
 }
+
+priv fn cache_test_bytes(n: u64, v: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < n { out.push(v); i += 1 }
+    out
+}
+
+priv fn cache_test_path(dir: str, key: [u8; 32]) -> str {
+    let full: Vec<u8> = []
+    for x in key { full.push(x) }
+    let hex = std.text.to_hex(full)
+    "$dir/${hex[0..2].clone()}/$hex.kv"
+}
+
+pub test "lfm3 cache eviction ignores foreign files and shards" {
+    provide { GpuSys, std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("lfm3evict")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let key1: [u8; 32] = [17u8; 32]
+        let key2: [u8; 32] = [34u8; 32]
+        let key3: [u8; 32] = [51u8; 32]
+        let payload: [u8] = [1u8, 2, 3, 4, 5, 6, 7, 8]
+        let root_foreign = "$dir/keep.bin"
+        let shard_foreign = "$dir/11/notes.txt"
+        let bad_kv = "$dir/11/keep.kv"
+        std.sys.Fs.write(root_foreign, cache_test_bytes(4096, 0x5Au8))?
+        std.sys.Fs.make_dir_all("$dir/11")?
+        std.sys.Fs.write(shard_foreign, cache_test_bytes(2048, 0x6Bu8))?
+        std.sys.Fs.write(bad_kv, cache_test_bytes(1024, 0x7Cu8))?
+        let full: Vec<u8> = []
+        for _i in 0u64..32u64 { full.push(34u8) }
+        let foreign_hex = std.text.to_hex(full)
+        let zz_file = "$dir/zz/zz${foreign_hex[2..64].clone()}.kv"
+        let upper_shard = "$dir/AA"
+        std.sys.Fs.make_dir_all("$dir/zz")?
+        std.sys.Fs.make_dir_all(upper_shard)?
+        std.sys.Fs.write(zz_file, cache_test_bytes(2048, 0x7Du8))?
+        std.sys.Fs.write("$upper_shard/${foreign_hex}.kv", cache_test_bytes(2048, 0x7Eu8))?
+        // 300 bytes fit two 136-byte entries; foreign files must not count toward the limit.
+        assert lfm3_cache_save(dir, 300, 0, key1, payload) == "saved"
+        assert lfm3_cache_save(dir, 300, 0, key2, payload) == "saved"
+        let p1 = cache_test_path(dir, key1)
+        let p2 = cache_test_path(dir, key2)
+        assert std.sys.Fs.exists(p1)?
+        assert std.sys.Fs.exists(p2)?
+        std.sys.Fs.set_times(p1, std.sys.FileTime.Omit, std.sys.FileTime.At { value: std.time.Timestamp { ns: 1000 } })? 
+        std.sys.Fs.set_times(p2, std.sys.FileTime.Omit, std.sys.FileTime.At { value: std.time.Timestamp { ns: 2000 } })? 
+        assert lfm3_cache_save(dir, 300, 0, key3, payload) == "saved"
+        assert !std.sys.Fs.exists(p1)?
+        assert std.sys.Fs.exists(p2)?
+        assert std.sys.Fs.exists(cache_test_path(dir, key3))?
+        // Foreign and non-canonical entries stay even when they are larger than the limit.
+        assert std.sys.Fs.read(root_foreign)? == cache_test_bytes(4096, 0x5Au8)
+        assert std.sys.Fs.read(shard_foreign)? == cache_test_bytes(2048, 0x6Bu8)
+        assert std.sys.Fs.read(bad_kv)? == cache_test_bytes(1024, 0x7Cu8)
+        assert std.sys.Fs.read(zz_file)? == cache_test_bytes(2048, 0x7Du8)
+        assert std.sys.Fs.read("$upper_shard/${foreign_hex}.kv")? == cache_test_bytes(2048, 0x7Eu8)
+    }
+}
+
+pub test "lfm3 cache rejects symlinks and non-regular paths" {
+    provide { GpuSys, std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("lfm3links")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let cache = "${tmp.path()}/cache"
+        let outside = "${tmp.path()}/outside"
+        std.sys.Fs.make_dir_all(outside)?
+        let victim = "$outside/victim.bin"
+        let victim_bytes = cache_test_bytes(64, 0x56u8)
+        std.sys.Fs.write(victim, victim_bytes)?
+        let key: [u8; 32] = [171u8; 32]
+        let target = cache_test_path(cache, key)
+        std.sys.Fs.make_dir_all("$cache/ab")?
+        std.sys.Fs.symlink(victim, target)?
+        let loaded = lfm3_cache_load(cache, key)
+        assert !loaded.hit
+        assert loaded.why == "bad: non-regular"
+        assert lfm3_cache_save(cache, 1_000_000, 0, key, [1u8, 2, 3]) == "failed: cache path is not a regular file"
+        assert std.sys.Fs.read(victim)? == victim_bytes
+        lfm3_cache_invalidate(cache, key)
+        assert std.sys.Fs.exists(target)?
+        assert std.sys.Fs.read(victim)? == victim_bytes
+        // A symlinked shard directory is refused and never followed.
+        let shard_key: [u8; 32] = [205u8; 32]
+        let shard_target = "$cache/cd"
+        std.sys.Fs.symlink(outside, shard_target)?
+        let shard_load = lfm3_cache_load(cache, shard_key)
+        assert !shard_load.hit
+        assert shard_load.why == "bad: non-regular"
+        let shard_save = lfm3_cache_save(cache, 1_000_000, 0, shard_key, [1u8, 2, 3])
+        assert shard_save == "failed: not a directory: $shard_target"
+        assert !std.sys.Fs.exists(cache_test_path(outside, shard_key))?
+        // A directory standing where a cache file should be is rejected too.
+        let dir_key: [u8; 32] = [239u8; 32]
+        let dir_path = cache_test_path(cache, dir_key)
+        std.sys.Fs.make_dir_all(dir_path)?
+        assert lfm3_cache_load(cache, dir_key).why == "bad: non-regular"
+        assert lfm3_cache_save(cache, 1_000_000, 0, dir_key, [1u8, 2, 3]) == "failed: cache path is not a regular file"
+        lfm3_cache_invalidate(cache, dir_key)
+        assert std.sys.Fs.exists(dir_path)?
+        // A symlinked cache root is refused as well.
+        let link_root = "${tmp.path()}/cache-link"
+        std.sys.Fs.symlink(outside, link_root)?
+        assert lfm3_cache_load(link_root, key).why == "bad: non-regular"
+        assert lfm3_cache_save(link_root, 1_000_000, 0, key, [1u8, 2, 3]) == "failed: not a directory: $link_root"
+    }
+}
