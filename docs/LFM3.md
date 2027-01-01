@@ -180,7 +180,7 @@ tokens also match the llama.cpp oracle). Additional current-build measurements:
 
 ```sh
 blood check
-blood test src -k lfm3 -k d1 --release      # 16/16
+blood test src -k lfm3 -k d1 --release      # 18/18
 blood test server -k "LFM3" --release       # 14/14
 python3 tests/check_lfm3_parity.py MODEL BIN --oracle tests/oracle/oracle_official_g10.json
 python3 tests/check_lfm3_chat_oracle.py CYBER_MODEL BIN

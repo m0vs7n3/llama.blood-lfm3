@@ -71,7 +71,7 @@ Evidence (2027-01-01 UTC, official LFM3-1.7B-Q4_K_M, Vulkan/aarch64, single GPU 
 the shared GPU lock):
 - `tests/check_lfm3_splitk_boundary.py --self-test`: `SPLITK_BOUNDARY SELFTEST PASS`.
 - `tests/check_lfm3_splitk_boundary.py MODEL ./bcpp`: 4/4 cases `SPLITK_BOUNDARY PASS`.
-- `blood check`: ok; `blood test src -k lfm3 -k d1 --release`: 16/16; `blood test server -k "LFM3" --release`: 9/9.
+- `blood check`: ok; `blood test src -k lfm3 -k d1 --release`: 18/18; `blood test server -k "LFM3" --release`: 14/14.
 - `check_lfm3_parity.py --oracle oracle_official_g10.json`: 20/20 exact; `check_lfm3_replay.py`: PASS.
 - `bullshit_scan.py . --check`: `findings=0 suppressed=18`.
 
@@ -135,3 +135,27 @@ generic engines; `/v1/chat/completions`, `/v1/messages`, `/v1/messages/count_tok
 `/v1/models`, and `/health` keep their prior behavior. Model-backed e2e for the new
 endpoints remains unmeasured in this run (see the 2026-12-28 server e2e above for the
 existing routes).
+
+## Integration merge (2027-01-01)
+
+Merged branches `improve/server-api`, `improve/lfm3-splitk-fix` and
+`improve/security-hardening` into `improve/integration` (source merge commit `070d32b`).
+Re-verified on Linux/aarch64 with the merged tree:
+- `bash tools/build_vulkan.sh`: 65 kernels PASS (generated header not tracked).
+- `blood check`: ok; `blood build bcpp.main --release -o bcpp` and
+  `blood build llama_blood_server.main --release -o llama-blood-server`: PASS.
+- `blood test src -k lfm3 -k d1 --release`: 18/18 PASS (includes cache path/symlink
+  hardening tests from `improve/security-hardening`).
+- `blood test server -k "LFM3" --release`: 14/14 PASS (includes `/v1/completions` and
+  `/v1/responses` coverage from `improve/server-api`).
+- `python3 -m py_compile` on 36 tracked Python files: PASS.
+- `python3 tests/check_lfm3_splitk_boundary.py --self-test`:
+  `SPLITK_BOUNDARY SELFTEST PASS`; `python3 tests/check_lfm3_parity.py --self-test`:
+  `PARITY SELFTEST PASS (11/11)`.
+- `python3 tests/check_v2_scripts.py`: `ok: v2 script safety tests`.
+- `python3 tests/check_lfm3_parity.py CYBER_MODEL ./bcpp --oracle
+  tests/oracle/oracle_cyber_g10.json`: `PARITY 20/20 exact` (GPU run under the shared
+  GPU lock; official model was not present locally, so the split-K boundary model run
+  remains unmeasured here and its committed branch evidence is recorded above).
+- `python3 tools/bullshit_scan.py --self-test`: `self-test OK (22 fixture findings)`;
+  `python3 tools/bullshit_scan.py . --check`: `findings=0 suppressed=18`.

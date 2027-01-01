@@ -4,7 +4,7 @@
   "provenance": {
     "method": "git-tracked hand-written source lines: .blood .c .h .cpp .hpp .m .mm .metal .cu .cuh .comp .inc .glsl .py .sh plus Makefile/CMakeLists.txt; excludes generated/vendored/assets/results/models/docs reference trees",
     "w0_commit": "b037f29",
-    "final_source_commit": "e1fc57c",
+    "final_source_commit": "070d32b",
     "measured_on": "2027-01-01",
     "w0_loc": 41452,
     "target_reduction_pct": 15,
@@ -14,24 +14,24 @@
   },
   "loc": {
     "w0": 41452,
-    "final": 33264,
-    "saved": 8188,
-    "saved_pct": 19.75,
+    "final": 33851,
+    "saved": 7601,
+    "saved_pct": 18.34,
     "target_15pct_loc": 35234,
-    "below_target_loc": 1970,
+    "below_target_loc": 1383,
     "files_w0": 179,
-    "files_final": 204,
-    "final_including_scanner_loc": 33861,
-    "files_final_including_scanner": 205,
-    "saved_including_scanner_loc": 7591,
-    "saved_including_scanner_pct": 18.31,
-    "below_target_loc_including_scanner": 1373
+    "files_final": 206,
+    "final_including_scanner_loc": 34448,
+    "files_final_including_scanner": 207,
+    "saved_including_scanner_loc": 7004,
+    "saved_including_scanner_pct": 16.9,
+    "below_target_loc_including_scanner": 786
   },
   "docs": {
     "readme_lines_w0": 200,
     "readme_lines_final": 220,
     "markdown_lines_w0": 2048,
-    "markdown_lines_final": 2777,
+    "markdown_lines_final": 2844,
     "doc_dup_lines_w0": 1,
     "doc_dup_paras_w0": 0,
     "doc_dup_lines_final": 2,
@@ -79,7 +79,7 @@
     }
   ],
   "test_counts": {
-    "blood_unit_lfm3_d1": "16/16",
+    "blood_unit_lfm3_d1": "18/18",
     "server_lfm3": "14/14",
     "parity_official_fp16": "20/20",
     "parity_cyber_fp16": "20/20",

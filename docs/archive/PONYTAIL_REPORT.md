@@ -3,7 +3,7 @@
 ## Provenance and method
 
 - Scope: git-tracked hand-written source and documentation in this repository.
-  W0 reference commit `b037f29`; final source commit `faf179a` (later
+  W0 reference commit `b037f29`; final source commit `070d32b` (later
   docs-only commits do not change source counts).
 - LOC definition: physical lines in git-tracked `.blood`, `.c`, `.h`, `.cpp`,
   `.hpp`, `.m`, `.mm`, `.metal`, `.cu`, `.cuh`, `.comp`, `.inc`, `.glsl`, `.py`,
@@ -27,22 +27,22 @@
 
 | Metric | W0 | Final |
 |---|---:|---:|
-| Hand-written LOC | 41,452 LOC | 33,264 LOC |
-| Hand-written LOC incl. scanner (205 files, final tree) | 41,452 LOC | 33,861 LOC (18.31% saved — PASS) |
-| Source files | 179 | 204 |
+| Hand-written LOC | 41,452 LOC | 33,851 LOC |
+| Hand-written LOC incl. scanner (207 files, final tree) | 41,452 LOC | 34,448 LOC (16.90% saved — PASS) |
+| Source files | 179 | 206 |
 | README lines | 200 lines | 220 lines |
-| All Markdown lines | 2,048 lines | 2,777 lines |
+| All Markdown lines | 2,048 lines | 2,844 lines |
 | Duplicate function groups / raw repeated-body lines | 64 / 3,377 | 22 / 88 |
 | Repeated 5-line windows / upper duplicate lines | 898 / 39,830 | 80 / 1,165 |
 | Dead private symbols | 2 | 0 |
 | Documentation duplicate lines / paragraphs | 1 / 0 | 2 / 0 |
 | Comment/LOC ratio | 3.6 percent | 4.6 percent |
 
-Saved 8,188 LOC (19.75% of baseline), 1,970 LOC below the target. Status:
+Saved 7,601 LOC (18.34% of baseline), 1,383 LOC below the target. Status:
 **PASS**. Including the mandated 597-LOC audit scanner, the final tree is
-33,861 LOC (18.31% saved), still 1,373 LOC below target — **PASS**.
+34,448 LOC (16.90% saved), still 786 LOC below target — **PASS**.
 
-Verification evidence retained: 16/16 Blood unit tests (`lfm3`/`d1`), 14/14 LFM3
+Verification evidence retained: 18/18 Blood unit tests (`lfm3`/`d1`), 14/14 LFM3
 server tests, and greedy parity 20/20 for official LFM3-1.7B FP16, 20/20 for
 Cyber FP16, 20/20 for official with `--kv-q8`, and 17/20 for Cyber with
 `--kv-q8` (see `docs/LFM3.md` and `README.md`).
