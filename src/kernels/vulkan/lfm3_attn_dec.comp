@@ -20,7 +20,8 @@ void main() {
   uint H = pc.p[1], G = pc.p[2], D = pc.p[3], cap = pc.p[4], window = pc.p[6];
   uint pos0 = b5.x[0];
   uint total0 = pos0 + 1u;
-  uint splits = total0 >= 4096u ? 16u : total0 >= 1536u ? 8u : total0 >= 384u ? 4u : 1u;
+  // Split bands must match lf_dec_splits in src/lfm3.blood (recorded template grids).
+  uint splits = total0 >= 4096u ? 16u : total0 >= 1536u ? 8u : total0 >= 512u ? 4u : 1u;
   // Phase from pipeline consts (merge runs on a second pipeline object over this shader
   // with c[0]=1), so grids stay band-sized and token-invariant within a band.
   uint phase = pc.c[0];
