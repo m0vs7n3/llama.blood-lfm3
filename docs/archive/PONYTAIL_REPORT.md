@@ -3,7 +3,7 @@
 ## Provenance and method
 
 - Scope: git-tracked hand-written source and documentation in this repository.
-  W0 reference commit `b037f29`; final source commit `070d32b` (later
+  W0 reference commit `b037f29`; final source commit `1c42d22` (later
   docs-only commits do not change source counts).
 - LOC definition: physical lines in git-tracked `.blood`, `.c`, `.h`, `.cpp`,
   `.hpp`, `.m`, `.mm`, `.metal`, `.cu`, `.cuh`, `.comp`, `.inc`, `.glsl`, `.py`,
@@ -27,37 +27,37 @@
 
 | Metric | W0 | Final |
 |---|---:|---:|
-| Hand-written LOC | 41,452 LOC | 33,851 LOC |
-| Hand-written LOC incl. scanner (207 files, final tree) | 41,452 LOC | 34,448 LOC (16.90% saved — PASS) |
-| Source files | 179 | 206 |
+| Hand-written LOC | 41,452 LOC | 34,011 LOC |
+| Hand-written LOC incl. scanner (208 files, final tree) | 41,452 LOC | 34,608 LOC (16.51% saved — PASS) |
+| Source files | 179 | 207 |
 | README lines | 200 lines | 220 lines |
-| All Markdown lines | 2,048 lines | 2,844 lines |
+| All Markdown lines | 2,048 lines | 2,969 lines |
 | Duplicate function groups / raw repeated-body lines | 64 / 3,377 | 22 / 88 |
 | Repeated 5-line windows / upper duplicate lines | 898 / 39,830 | 80 / 1,165 |
 | Dead private symbols | 2 | 0 |
 | Documentation duplicate lines / paragraphs | 1 / 0 | 2 / 0 |
 | Comment/LOC ratio | 3.6 percent | 4.6 percent |
 
-Saved 7,601 LOC (18.34% of baseline), 1,383 LOC below the target. Status:
+Saved 7,441 LOC (17.95% of baseline), 1,223 LOC below the target. Status:
 **PASS**. Including the mandated 597-LOC audit scanner, the final tree is
-34,448 LOC (16.90% saved), still 786 LOC below target — **PASS**.
+34,608 LOC (16.51% saved), still 626 LOC below target — **PASS**.
 
-Verification evidence retained: 18/18 Blood unit tests (`lfm3`/`d1`), 14/14 LFM3
+Verification evidence retained: 18/18 Blood unit tests (`lfm3`/`d1`), 18/18 LFM3
 server tests, and greedy parity 20/20 for official LFM3-1.7B FP16, 20/20 for
 Cyber FP16, 20/20 for official with `--kv-q8`, and 17/20 for Cyber with
 `--kv-q8` (see `docs/LFM3.md` and `README.md`).
 
 ## Largest final files (W0 -> final)
 
-- `src/d1.blood`: 2,400 -> 2,398 LOC — d1-2B packed-set graph, validation,
+- `src/d1.blood`: 2,400 -> 2,404 LOC — d1-2B packed-set graph, validation,
   calibrated readouts and parsers; one cohesive module tied to oracle fixtures.
 - `src/vulkan_bridge.c`: 2,060 -> 2,075 LOC — complete `bc_*` Vulkan ABI,
   loader and kernel contracts in one C translation unit.
 - `src/cpu_bridge.c`: 1,933 -> 1,919 LOC — scalar CPU reference kernels for
   parity and fallback builds.
-- `src/lfm3.blood`: 1,465 -> 1,426 LOC — LFM3 loader/graph, quantized KV,
+- `src/lfm3.blood`: 1,465 -> 1,434 LOC — LFM3 loader/graph, quantized KV,
   checkpoint export/import and BLAKE3 prefix cache.
-- `server/lfm3.blood`: 706 -> 714 LOC — LFM3 server request/streaming path.
+- `server/lfm3.blood`: 706 -> 722 LOC — LFM3 server request/streaming path.
 
 These files remain above the 1,500-line review threshold where noted; the
 rationale is recorded in `docs/ARCHITECTURE.md` and the scanner allowlist.
