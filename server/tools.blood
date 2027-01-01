@@ -216,43 +216,61 @@ pub fn parse_bare(text: str, names: Vec<str>) -> Vec<Ev> {
 /// `indent` is 0, else indented by `indent` spaces per level.
 pub fn json_text(v: std.json.Value, indent: u64) -> str {
     let out: str = ""
-    put_json(v, indent, 0, mut out)
+    try { put_json(v, indent, 0, mut out, std.u64.MAX, "JSON")? } catch { _ => () }
     out
 }
 
-priv fn put_line(indent: u64, depth: u64, mut out: str) {
-    if indent == 0 { return }
-    out.push("\n")
-    for _i in 0u64..indent * depth { out.push(" ") }
+/// Like `json_text`, but fails when the output would pass `max` bytes. It stops at the limit,
+/// so a deeply nested tool schema cannot expand into a huge copy.
+pub fn json_text_limited(v: std.json.Value, indent: u64, max: u64, what: str) -> str fails { Refused } {
+    let out: str = ""
+    put_json(v, indent, 0, mut out, max, what)?
+    out
 }
 
-priv fn put_json(v: std.json.Value, indent: u64, depth: u64, mut out: str) {
+priv fn put_piece(mut out: str, s: str, max: u64, what: str) fails { Refused } {
+    if out.len() > max || s.len() > max - out.len() { fail bad("$what is more than the limit of $max bytes") }
+    out.push(s)
+}
+
+priv fn put_line(indent: u64, depth: u64, mut out: str, max: u64, what: str) fails { Refused } {
+    if indent == 0 { return }
+    put_piece(mut out, "\n", max, what)?
+    if depth > max / indent { fail bad("$what is more than the limit of $max bytes") }
+    for _i in 0u64..indent * depth { put_piece(mut out, " ", max, what)? }
+}
+
+priv fn put_json(v: std.json.Value, indent: u64, depth: u64, mut out: str, max: u64, what: str) fails { Refused } {
     let sep: str = if indent == 0 { ", " } else { "," }
     match v {
         .List { items } => {
-            if items.len() == 0 { out.push("[]"); return }
-            out.push("[")
+            if items.len() == 0 { put_piece(mut out, "[]", max, what)?; return }
+            put_piece(mut out, "[", max, what)?
             for i in 0u64..items.len() {
-                if i > 0 { out.push(sep) }
-                put_line(indent, depth + 1, mut out)
-                put_json(items[i], indent, depth + 1, mut out)
+                if i > 0 { put_piece(mut out, sep, max, what)? }
+                put_line(indent, depth + 1, mut out, max, what)?
+                put_json(items[i], indent, depth + 1, mut out, max, what)?
             }
-            put_line(indent, depth, mut out)
-            out.push("]")
+            put_line(indent, depth, mut out, max, what)?
+            put_piece(mut out, "]", max, what)?
         }
         .Object { keys, values } => {
-            if keys.len() == 0 { out.push("{}"); return }
-            out.push("{")
+            if keys.len() == 0 { put_piece(mut out, "{}", max, what)?; return }
+            put_piece(mut out, "{", max, what)?
             for i in 0u64..keys.len() {
-                if i > 0 { out.push(sep) }
-                put_line(indent, depth + 1, mut out)
-                out.push(std.json.encode<str>(keys[i]))
-                out.push(": ")
-                put_json(values[i], indent, depth + 1, mut out)
+                if i > 0 { put_piece(mut out, sep, max, what)? }
+                put_line(indent, depth + 1, mut out, max, what)?
+                let key = std.json.encode<str>(keys[i])
+                put_piece(mut out, key, max, what)?
+                put_piece(mut out, ": ", max, what)?
+                put_json(values[i], indent, depth + 1, mut out, max, what)?
             }
-            put_line(indent, depth, mut out)
-            out.push("}")
+            put_line(indent, depth, mut out, max, what)?
+            put_piece(mut out, "}", max, what)?
         }
-        _ => out.push(v.encode())
+        _ => {
+            let text = v.encode()
+            put_piece(mut out, text, max, what)?
+        }
     }
 }

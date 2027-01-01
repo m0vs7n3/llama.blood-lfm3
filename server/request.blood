@@ -50,9 +50,45 @@ pub struct Ask {
 
 /// A longer run without a space costs too much time in BPE.
 priv const MAX_RUN: u64 = 65_536
-priv const MAX_STOPS: u64 = 16
+/// Structural request limits. They keep parsing, prompt building and tool JSON text inside the
+/// 16 MiB body cap and match common OpenAI/Anthropic field bounds (a tool name is at most 64
+/// bytes; descriptions are capped at 1 KiB).
+pub const MAX_STOPS: u64 = 16
+pub const MAX_STOP_CHARS: u64 = 1024
+pub const MAX_MESSAGES: u64 = 1024
+pub const MAX_TOOLS: u64 = 128
+pub const MAX_PARTS: u64 = 256
+pub const MAX_CALLS: u64 = 128
+pub const MAX_NAME_CHARS: u64 = 64
+pub const MAX_DESCRIPTION_CHARS: u64 = 1024
+pub const MAX_ARGUMENT_CHARS: u64 = 262_144
+pub const MAX_TOOL_JSON_CHARS: u64 = 131_072
+pub const MAX_INSTRUCTIONS_CHARS: u64 = 131_072
 
 pub fn bad(message: str) -> Refused { Refused { status: 400, message: message.clone() } }
+
+/// Rejects a list or array with more than `max` items.
+pub fn max_items(key: str, n: u64, max: u64) fails { Refused } {
+    if n > max { fail bad("$key must hold at most $max items") }
+}
+
+/// Rejects a string longer than `max` bytes.
+pub fn max_chars(key: str, s: str, max: u64) fails { Refused } {
+    if s.len() > max { fail bad("$key is ${s.len()} bytes, more than the limit of $max") }
+}
+
+/// Checks a tool or function name.
+pub fn check_tool_name(s: str, key: str) fails { Refused } {
+    if s.len() > MAX_NAME_CHARS { fail bad("$key must be at most $MAX_NAME_CHARS bytes") }
+}
+
+/// Checks an optional tool description: a string of at most `MAX_DESCRIPTION_CHARS` bytes.
+pub fn check_description(v: std.json.Value, key: str) fails { Refused } {
+    if field(v, key) is .Some(d) {
+        let .Some(s) = d.as_str() else { fail bad("$key must be a string") }
+        if s.len() > MAX_DESCRIPTION_CHARS { fail bad("$key must be at most $MAX_DESCRIPTION_CHARS bytes") }
+    }
+}
 
 /// A request that asks for a parameter the server does not implement.
 pub fn unsupported(message: str) -> Refused {
@@ -163,6 +199,7 @@ pub fn stop_list(v: std.json.Value, key: str) -> Vec<str> fails { Refused } {
     let out: Vec<str> = []
     let .Some(x) = field(v, key) else { return out }
     if x.as_str() is .Some(s) {
+        if s.len() > MAX_STOP_CHARS { fail bad("$key must be at most $MAX_STOP_CHARS bytes") }
         if !s.is_empty() { out.push(s) }
         return out
     }
@@ -170,6 +207,7 @@ pub fn stop_list(v: std.json.Value, key: str) -> Vec<str> fails { Refused } {
     for i in 0u64..x.len() {
         let .Some(e) = x.at_view(i) else { break }
         let .Some(s) = e.as_str() else { fail bad("$key must hold only strings") }
+        if s.len() > MAX_STOP_CHARS { fail bad("$key strings must be at most $MAX_STOP_CHARS bytes") }
         if !s.is_empty() { out.push(s) }
     }
     out
@@ -180,6 +218,7 @@ pub fn text_of(content: std.json.Value) -> str fails { Refused } {
     if content.is_null() { return "" }
     if content.as_str() is .Some(s) { return s }
     if !content.is_array() { fail bad("content must be a string or a list of parts") }
+    max_items("content", content.len(), MAX_PARTS)?
     let out: str = ""
     for i in 0u64..content.len() {
         let .Some(p) = content.at_view(i) else { break }
@@ -247,8 +286,11 @@ priv fn longest_run(s: str) -> u64 {
 /// Prompt tokens for a conversation. `tools` are OpenAI-style tool objects.
 pub fn build_prompt(h: Host, msgs: [bcpp.ChatMsg], tools: [std.json.Value], no_think: bool) -> Vec<u32> fails { Refused } {
     if msgs.len() == 0 { fail bad("messages must not be empty") }
+    max_items("messages", msgs.len(), MAX_MESSAGES)?
+    max_items("tools", tools.len(), MAX_TOOLS)?
     let indent: u64 = if h.style == bcpp.ChatStyle.Llama3 { 4 } else { 0 }
-    let texts: Vec<str> = [json_text(t, indent) for t in tools]
+    let texts: Vec<str> = []
+    for t in tools { texts.push(json_text_limited(t, indent, MAX_TOOL_JSON_CHARS, "tool JSON")?) }
     let bytes: u64 = 0
     let run: u64 = 0
     for m in msgs {

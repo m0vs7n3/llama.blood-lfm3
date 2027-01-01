@@ -26,17 +26,24 @@ pub fn openai_ask(h: Host, v: std.json.Value, clock: u64) -> Ask fails { Refused
     }
     if field(v, "tools") is .Some(list) {
         if !list.is_array() { fail bad("tools must be a list") }
+        max_items("tools", list.len(), MAX_TOOLS)?
         for i in 0u64..list.len() {
             let .Some(t) = list.at_view(i) else { break }
             let .Some(f) = field(t, "function") else { fail bad("tools must hold function tools") }
             let name = need_str(f, "name")?
-            if off { continue }
+            check_tool_name(name, "tool name")?
+            check_description(f, "description")?
+            if off {
+                let _checked = json_text_limited(t.to_owned(), 0, MAX_TOOL_JSON_CHARS, "tool JSON")?
+                continue
+            }
             names.push(name)
             tools.push(t.to_owned())
         }
     }
     let .Some(list) = field(v, "messages") else { fail bad("messages is missing") }
     if !list.is_array() { fail bad("messages must be a list") }
+    max_items("messages", list.len(), MAX_MESSAGES)?
     let msgs: Vec<bcpp.ChatMsg> = []
     for i in 0u64..list.len() {
         let .Some(m) = list.at_view(i) else { break }
@@ -102,6 +109,7 @@ priv fn response_text(content: std.json.Value) -> str fails { Refused } {
     if content.is_null() { return "" }
     if content.as_str() is .Some(s) { return s }
     if !content.is_array() { fail bad("content must be a string or a list of parts") }
+    max_items("content", content.len(), MAX_PARTS)?
     let out: str = ""
     for i in 0u64..content.len() {
         let .Some(p) = content.at_view(i) else { break }
@@ -141,6 +149,7 @@ pub fn openai_response_ask(h: Host, v: std.json.Value, clock: u64) -> Ask fails 
     let msgs: Vec<bcpp.ChatMsg> = []
     if field(v, "instructions") is .Some(x) {
         let .Some(s) = x.as_str() else { fail bad("instructions must be a string") }
+        max_chars("instructions", s, MAX_INSTRUCTIONS_CHARS)?
         if !s.is_empty() { msgs.push(bcpp.ChatMsg { role: bcpp.ChatRole.System, text: s }) }
     }
     let .Some(inp) = field(v, "input") else { fail bad("input is missing") }
@@ -149,6 +158,7 @@ pub fn openai_response_ask(h: Host, v: std.json.Value, clock: u64) -> Ask fails 
         msgs.push(bcpp.ChatMsg { role: bcpp.ChatRole.User, text: s })
     } else if inp.is_array() {
         if inp.len() == 0 { fail bad("input must not be empty") }
+        max_items("input", inp.len(), MAX_MESSAGES)?
         for i in 0u64..inp.len() {
             let .Some(item) = inp.at_view(i) else { break }
             response_input_item(h, item, mut msgs)?
@@ -156,6 +166,7 @@ pub fn openai_response_ask(h: Host, v: std.json.Value, clock: u64) -> Ask fails 
     } else {
         fail bad("input must be a string or a list of message objects")
     }
+    if msgs.len() > MAX_MESSAGES { fail bad("input and instructions must make at most $MAX_MESSAGES messages") }
     if field(v, "reasoning") is .Some(r) {
         if !r.is_object() { fail bad("reasoning must be an object") }
     }
@@ -168,20 +179,27 @@ pub fn openai_response_ask(h: Host, v: std.json.Value, clock: u64) -> Ask fails 
     let names: Vec<str> = []
     if field(v, "tools") is .Some(list) {
         if !list.is_array() { fail bad("tools must be a list") }
+        max_items("tools", list.len(), MAX_TOOLS)?
         for i in 0u64..list.len() {
             let .Some(t) = list.at_view(i) else { break }
             let kind = need_str(t, "type")?
             if kind != "function" { fail bad("only function tools are supported") }
             let name = need_str(t, "name")?
+            check_tool_name(name, "tool name")?
+            check_description(t, "description")?
             let schema: std.json.Value = std.json.Value.Null
             if field(t, "parameters") is .Some(p) {
                 schema = p
             } else {
                 schema = std.json.Value.parse("{\"type\": \"object\"}") catch { std.json.Bad { .. } => fail bad("could not build the default tool schema") }
             }
-            if off { continue }
+            let tool = function_tool(name, field(t, "description"), schema)
+            if off {
+                let _checked = json_text_limited(tool, 0, MAX_TOOL_JSON_CHARS, "tool JSON")?
+                continue
+            }
             names.push(name.clone())
-            tools.push(function_tool(name, field(t, "description"), schema))
+            tools.push(tool)
         }
     }
     let max = opt_count(v, "max_output_tokens")?
@@ -212,14 +230,18 @@ priv fn openai_message(h: Host, m: std.json.Value) -> bcpp.ChatMsg fails { Refus
             let calls: Vec<bcpp.ChatCall> = []
             if field(m, "tool_calls") is .Some(list) {
                 if !list.is_array() { fail bad("tool_calls must be a list") }
+                max_items("tool_calls", list.len(), MAX_CALLS)?
                 for i in 0u64..list.len() {
                     let .Some(t) = list.at_view(i) else { break }
                     let .Some(f) = field(t, "function") else { fail bad("tool_calls must hold function calls") }
                     let raw = need_str(f, "arguments")?
+                    if raw.len() > MAX_ARGUMENT_CHARS { fail bad("tool call arguments is ${raw.len()} bytes, more than the limit of $MAX_ARGUMENT_CHARS") }
+                    let name = need_str(f, "name")?
+                    check_tool_name(name, "tool call name")?
                     let args = std.json.Value.parse(if raw.trim().is_empty() { "{}" } else { raw }) catch {
                         std.json.Bad { .. } => fail bad("tool call arguments must be JSON text")
                     }
-                    calls.push(bcpp.ChatCall { name: need_str(f, "name")?, args: json_text(args, 0) })
+                    calls.push(bcpp.ChatCall { name: name, args: json_text_limited(args, 0, MAX_ARGUMENT_CHARS, "tool call arguments JSON")? })
                 }
             }
             bcpp.ChatMsg { role: bcpp.ChatRole.Assistant, text: old_reply(h, text), calls: calls }

@@ -9,10 +9,12 @@ pub fn anthropic_ask(h: Host, v: std.json.Value, clock: u64, count: bool) -> Ask
     if field(v, "system") is .Some(s) { msgs.push(bcpp.ChatMsg { role: bcpp.ChatRole.System, text: text_of(s)? }) }
     let .Some(list) = field(v, "messages") else { fail bad("messages is missing") }
     if !list.is_array() || list.len() == 0 { fail bad("messages must be a list with at least one message") }
+    max_items("messages", list.len(), MAX_MESSAGES)?
     for i in 0u64..list.len() {
         let .Some(m) = list.at_view(i) else { break }
         anthropic_message(h, m, mut msgs)?
     }
+    if msgs.len() > MAX_MESSAGES { fail bad("messages and system must make at most $MAX_MESSAGES messages") }
     let off = false
     if field(v, "tool_choice") is .Some(c) {
         if !c.is_object() { fail bad("tool_choice must be an object") }
@@ -27,12 +29,19 @@ pub fn anthropic_ask(h: Host, v: std.json.Value, clock: u64, count: bool) -> Ask
     let names: Vec<str> = []
     if field(v, "tools") is .Some(ts) {
         if !ts.is_array() { fail bad("tools must be a list") }
+        max_items("tools", ts.len(), MAX_TOOLS)?
         for i in 0u64..ts.len() {
             let .Some(t) = ts.at_view(i) else { break }
             let name = need_str(t, "name")?
+            check_tool_name(name, "tool name")?
+            check_description(t, "description")?
             let .Some(schema) = field(t, "input_schema") else { fail bad("tool $name has no input_schema, and server tools are not supported") }
-            if off { continue }
-            tools.push(openai_tool(name, field(t, "description"), schema))
+            let tool = openai_tool(name, field(t, "description"), schema)
+            if off {
+                let _checked = json_text_limited(tool, 0, MAX_TOOL_JSON_CHARS, "tool JSON")?
+                continue
+            }
+            tools.push(tool)
             names.push(name)
         }
     }
@@ -70,6 +79,7 @@ priv fn anthropic_message(h: Host, m: std.json.Value, mut msgs: Vec<bcpp.ChatMsg
     let calls: Vec<bcpp.ChatCall> = []
     let had = true
     if content.is_array() {
+        max_items("content", content.len(), MAX_PARTS)?
         had = false
         for i in 0u64..content.len() {
             let .Some(p) = content.at_view(i) else { break }
@@ -81,8 +91,11 @@ priv fn anthropic_message(h: Host, m: std.json.Value, mut msgs: Vec<bcpp.ChatMsg
                     had = true
                 }
                 "tool_use" => {
+                    if calls.len() >= MAX_CALLS { fail bad("a message can hold at most $MAX_CALLS tool_use blocks") }
                     let .Some(input) = field(p, "input") else { fail bad("tool_use has no input") }
-                    calls.push(bcpp.ChatCall { name: need_str(p, "name")?, args: json_text(input, 0) })
+                    let name = need_str(p, "name")?
+                    check_tool_name(name, "tool name")?
+                    calls.push(bcpp.ChatCall { name: name, args: json_text_limited(input, 0, MAX_ARGUMENT_CHARS, "tool call arguments JSON")? })
                 }
                 "tool_result" => {
                     let result: str = ""
