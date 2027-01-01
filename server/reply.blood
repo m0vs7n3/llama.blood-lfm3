@@ -133,17 +133,23 @@ pub fn Reply.end(mut r: Reply, why: Finish) {
     }
 }
 
-/// An error body in the style of `api`.
-pub fn error_json(api: Api, status: u16, message: str) -> str {
+/// An error body in the style of `api`, with an optional machine-readable `code`.
+pub fn error_json_code(api: Api, status: u16, message: str, code: str) -> str {
     let server = status >= 500
+    let code_json: str = if code.is_empty() { "null" } else { quote(code) }
     match api {
         .OpenAi | .Completion | .Response => {
             let kind: str = if server { "server_error" } else { "invalid_request_error" }
-            "{\"error\":{\"message\":${quote(message)},\"type\":\"$kind\",\"param\":null,\"code\":null}}"
+            "{\"error\":{\"message\":${quote(message)},\"type\":\"$kind\",\"param\":null,\"code\":$code_json}}"
         }
         .Anthropic => {
             let kind: str = if status == 404 { "not_found_error" } else if status == 503 { "overloaded_error" } else if status == 403 { "permission_error" } else if server { "api_error" } else { "invalid_request_error" }
             "{\"type\":\"error\",\"error\":{\"type\":\"$kind\",\"message\":${quote(message)}}}"
         }
     }
+}
+
+/// An error body in the style of `api`.
+pub fn error_json(api: Api, status: u16, message: str) -> str {
+    error_json_code(api, status, message, "")
 }

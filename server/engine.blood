@@ -113,7 +113,7 @@ pub fn Engine.busy(en: Engine) -> bool { en.count(Phase.Running) + en.count(Phas
 
 /// Queues a request under the unique `id`.
 pub fn Engine.add(mut en: Engine, id: u64, api: Api, move a: Ask, created: i64) fails { Refused } {
-    if en.gens.len() >= MAX_LIVE { fail Refused { status: 503, message: "the server already has $MAX_LIVE requests" } }
+    if en.gens.len() >= MAX_LIVE { fail Refused { status: 503, message: "the server already has $MAX_LIVE requests", code: "overloaded" } }
     let sampler: Option<bcpp.Sampler> = .None
     if !a.sp.is_plain_greedy() {
         let s = bcpp.Sampler.new(a.sp)

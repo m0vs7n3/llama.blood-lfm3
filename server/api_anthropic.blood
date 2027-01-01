@@ -3,6 +3,8 @@ namespace llama_blood_server
 
 /// Checks a request body and builds its prompt. `count` is for `count_tokens`, which needs no `max_tokens`.
 pub fn anthropic_ask(h: Host, v: std.json.Value, clock: u64, count: bool) -> Ask fails { Refused } {
+    if field(v, "thinking") is .Some(_) { fail unsupported("thinking is not supported; control thinking with the server --no-think flag") }
+    reject_present(v, "metadata")?
     let msgs: Vec<bcpp.ChatMsg> = []
     if field(v, "system") is .Some(s) { msgs.push(bcpp.ChatMsg { role: bcpp.ChatRole.System, text: text_of(s)? }) }
     let .Some(list) = field(v, "messages") else { fail bad("messages is missing") }
@@ -13,7 +15,13 @@ pub fn anthropic_ask(h: Host, v: std.json.Value, clock: u64, count: bool) -> Ask
     }
     let off = false
     if field(v, "tool_choice") is .Some(c) {
-        if field(c, "type") is .Some(t) { off = t.as_str() is .Some("none") }
+        if !c.is_object() { fail bad("tool_choice must be an object") }
+        let .Some(tv) = field(c, "type") else { fail bad("tool_choice.type is missing") }
+        let .Some(ts) = tv.as_str() else { fail bad("tool_choice.type must be a string") }
+        if ts == "none" { off = true }
+        else if ts != "auto" { fail unsupported("tool_choice type $ts is not supported, only auto or none") }
+        if field(c, "name") is .Some(_) { fail unsupported("named tool_choice is not supported") }
+        if field(c, "disable_parallel_tool_use") is .Some(_) { fail unsupported("tool_choice.disable_parallel_tool_use is not supported") }
     }
     let tools: Vec<std.json.Value> = []
     let names: Vec<str> = []

@@ -259,3 +259,94 @@ test "LFM3 responses function calls render as output items" {
     assert api_t_text_at(last, ["response", "output", "1", "type"]) == "function_call"
     assert api_t_text_at(last, ["response", "output", "1", "name"]) == "add"
 }
+
+priv fn api_t_chat_says(body: str) -> str {
+    let h = api_t_host()
+    try { let _a = openai_ask(h, parse_body(std.bytes.of_str(body))?, 1)?; "ok" } catch { Refused { message, .. } => message }
+}
+
+priv fn api_t_chat_code(body: str) -> str {
+    let h = api_t_host()
+    try { let _a = openai_ask(h, parse_body(std.bytes.of_str(body))?, 1)?; "ok" } catch { Refused { code, .. } => code }
+}
+
+priv fn api_t_anthropic_says(body: str) -> str {
+    let h = api_t_host()
+    try { let _a = anthropic_ask(h, parse_body(std.bytes.of_str(body))?, 1, false)?; "ok" } catch { Refused { message, .. } => message }
+}
+
+test "LFM3 chat rejects unsupported parameters with 400" {
+    let user = "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]"
+    assert api_t_chat_says("{$user}") == "ok"
+    for extra in [
+        "\"response_format\":{\"type\":\"json_object\"}",
+        "\"logprobs\":true",
+        "\"top_logprobs\":2",
+        "\"presence_penalty\":0.5",
+        "\"frequency_penalty\":0.5",
+        "\"logit_bias\":{\"1\":1}",
+        "\"parallel_tool_calls\":false",
+        "\"best_of\":2",
+        "\"n\":2",
+        "\"tool_choice\":\"required\"",
+        "\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"f\"}}",
+    ] {
+        let body = "{$user,$extra}"
+        assert api_t_chat_says(body) != "ok"
+        assert api_t_chat_code(body) == "unsupported_parameter"
+    }
+    assert api_t_chat_says("{$user,\"logprobs\":false}") == "ok"
+    assert api_t_chat_says("{$user,\"presence_penalty\":0,\"frequency_penalty\":0.0,\"logit_bias\":{}}") == "ok"
+    assert api_t_chat_says("{$user,\"tool_choice\":\"auto\"}") == "ok"
+    assert api_t_chat_says("{$user,\"tool_choice\":\"none\"}") == "ok"
+}
+
+test "LFM3 messages rejects unsupported parameters and validates tool_choice" {
+    let base = "\"max_tokens\":5,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]"
+    assert api_t_anthropic_says("{$base}") == "ok"
+    assert api_t_anthropic_says("{$base,\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":1000}}").contains("thinking is not supported")
+    assert api_t_anthropic_says("{$base,\"metadata\":{\"user_id\":\"u\"}}") == "metadata is not supported"
+    assert api_t_anthropic_says("{$base,\"tool_choice\":\"auto\"}") == "tool_choice must be an object"
+    assert api_t_anthropic_says("{$base,\"tool_choice\":{\"type\":\"any\"}}").contains("only auto or none")
+    assert api_t_anthropic_says("{$base,\"tool_choice\":{\"type\":\"tool\",\"name\":\"f\"}}").contains("only auto or none")
+    assert api_t_anthropic_says("{$base,\"tool_choice\":{\"type\":\"auto\",\"name\":\"f\"}}") == "named tool_choice is not supported"
+    assert api_t_anthropic_says("{$base,\"tool_choice\":{\"type\":\"auto\",\"disable_parallel_tool_use\":true}}").contains("disable_parallel_tool_use is not supported")
+    assert api_t_anthropic_says("{$base,\"tool_choice\":{\"type\":\"auto\"}}") == "ok"
+    assert api_t_anthropic_says("{$base,\"tool_choice\":{\"type\":\"none\"}}") == "ok"
+}
+
+test "LFM3 models endpoint returns model object or 404" {
+    let (status, body) = model_lookup_json("m", "m", 7)
+    assert status == 200 && body == model_object_json("m", 7)
+    let j = std.json.Value.parse(body)?
+    assert api_t_text_at(j, ["id"]) == "m"
+    assert api_t_text_at(j, ["object"]) == "model"
+    assert api_t_text_at(j, ["created"]) == "7"
+    assert api_t_text_at(j, ["owned_by"]) == "local"
+    let list = std.json.Value.parse(models_list_json("m", 7))?
+    assert api_t_text_at(list, ["object"]) == "list"
+    assert api_t_text_at(list, ["data", "0", "id"]) == "m"
+    let (missing, err) = model_lookup_json("m", "other", 7)
+    assert missing == 404
+    let e = std.json.Value.parse(err)?
+    assert api_t_text_at(e, ["error", "code"]) == "model_not_found"
+    assert api_t_text_at(e, ["error", "message"]).contains("other")
+}
+
+test "LFM3 error envelopes follow the request path" {
+    assert error_api_for_path("/v1/messages") == Api.Anthropic
+    assert error_api_for_path("/v1/messages/count_tokens") == Api.Anthropic
+    assert error_api_for_path("/v1/messages/unknown") == Api.Anthropic
+    assert error_api_for_path("/v1/chat/completions") == Api.OpenAi
+    assert error_api_for_path("/v1/models/m") == Api.OpenAi
+    let o = std.json.Value.parse(error_json_code(Api.OpenAi, 400, "bad", "unsupported_parameter"))?
+    assert api_t_text_at(o, ["error", "code"]) == "unsupported_parameter"
+    assert api_t_text_at(o, ["error", "type"]) == "invalid_request_error"
+    let d = std.json.Value.parse(error_json(Api.OpenAi, 400, "bad"))?
+    assert api_t_text_at(d, ["error", "code"]) == "null"
+    let a = std.json.Value.parse(error_json_code(Api.Anthropic, 404, "nope", "model_not_found"))?
+    assert api_t_text_at(a, ["type"]) == "error"
+    assert api_t_text_at(a, ["error", "type"]) == "not_found_error"
+    assert api_t_text_at(a, ["error", "message"]) == "nope"
+    assert !error_json_code(Api.Anthropic, 404, "nope", "model_not_found").contains("\"code\"")
+}

@@ -2,10 +2,11 @@
 /// Everything here reads JSON from the client, so nothing may index or do unchecked arithmetic on it.
 namespace llama_blood_server
 
-/// A request the server refuses, with a message for the client.
+/// A request the server refuses, with a message for the client and an optional machine-readable code.
 pub struct Refused {
     pub status: u16
     pub message: str
+    pub code: str = ""
 }
 
 /// Which generation backend loaded the model.
@@ -52,6 +53,35 @@ priv const MAX_RUN: u64 = 65_536
 priv const MAX_STOPS: u64 = 16
 
 pub fn bad(message: str) -> Refused { Refused { status: 400, message: message.clone() } }
+
+/// A request that asks for a parameter the server does not implement.
+pub fn unsupported(message: str) -> Refused {
+    Refused { status: 400, message: message.clone(), code: "unsupported_parameter" }
+}
+
+/// Rejects `key` when it is present and not null.
+pub fn reject_present(v: std.json.Value, key: str) fails { Refused } {
+    if field(v, key) is .Some(_) { fail unsupported("$key is not supported") }
+}
+
+/// Rejects a boolean switch unless it is absent, null, or false.
+pub fn reject_true(v: std.json.Value, key: str) fails { Refused } {
+    if field(v, key) is .Some(x) {
+        if x.as_bool() is .Some(false) { return }
+        fail unsupported("$key is not supported")
+    }
+}
+
+/// Rejects a numeric parameter unless it is absent, null, or 0.
+pub fn reject_nonzero(v: std.json.Value, key: str) fails { Refused } {
+    if field(v, key) is .Some(x) {
+        if x.as_f64() is .Some(n) {
+            if n == 0.0 { return }
+            fail unsupported("$key is not supported (only 0 is accepted)")
+        }
+        fail bad("$key must be a number")
+    }
+}
 
 /// Parses a request body, which must be a JSON object.
 pub fn parse_body(body: [u8]) -> std.json.Value fails { Refused } {
