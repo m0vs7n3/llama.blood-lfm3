@@ -177,6 +177,28 @@ pub fn tool_style(style: bcpp.ChatStyle, n_tools: u64) -> ToolStyle {
     if style == bcpp.ChatStyle.Llama3 { ToolStyle.Bare } else { ToolStyle.Tagged }
 }
 
+/// The OpenAI form of a tool, which is what the chat templates print.
+pub fn function_tool(name: str, description: Option<std.json.Value>, schema: std.json.Value) -> std.json.Value {
+    let f = std.json.ObjectBuilder { keys: std.buf.new(), values: std.buf.new() }
+    f.push("name", std.json.Value.Str(name.clone()))
+    if description is .Some(d) { f.push("description", d) }
+    f.push("parameters", schema)
+    let t = std.json.ObjectBuilder { keys: std.buf.new(), values: std.buf.new() }
+    t.push("type", std.json.Value.Str("function"))
+    t.push("function", (move f).finish())
+    (move t).finish()
+}
+
+/// Token IDs of a raw text prompt, with the same size guards as `build_prompt`.
+pub fn text_prompt(h: Host, text: str) -> Vec<u32> fails { Refused } {
+    let run = longest_run(text)
+    if run > MAX_RUN { fail bad("the prompt has $run bytes in a row without a space, more than the limit of $MAX_RUN") }
+    let ids = h.tok.encode(text, h.tok.add_bos)
+    if ids.len() == 0 { fail bad("the prompt is empty") }
+    if ids.len() > h.ctx.to_u64() { fail bad("the prompt has ${ids.len()} tokens, more than the context size of ${h.ctx}") }
+    ids
+}
+
 /// The longest run of bytes without a space, or of only spaces.
 priv fn longest_run(s: str) -> u64 {
     let best: u64 = 0

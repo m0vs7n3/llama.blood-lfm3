@@ -1,0 +1,261 @@
+namespace llama_blood_server
+
+/// A fake byte-level tokenizer with the LFM3 chat markers as special tokens.
+priv fn api_t_tok() -> bcpp.Tokenizer {
+    let rank: Map<Vec<u8>, u32> = Map.new()
+    let vocab: Vec<Vec<u8>> = []
+    for b in 0u32..256 {
+        let key: Vec<u8> = [b.to_u8()]
+        rank.insert(key.clone(), b)
+        vocab.push(key)
+    }
+    let special: Vec<u32> = []
+    for name in [
+        "<|startoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>",
+        "<tools>", "</tools>", "<tool_call>", "</tool_call>", "<function=", "</function>",
+        "<parameter=", "</parameter>", "<tool_response>", "</tool_response>",
+    ] {
+        let id = vocab.len().to_u32()
+        vocab.push(std.bytes.of_str(name))
+        special.push(id)
+    }
+    bcpp.Tokenizer { rank: rank, vocab: vocab, special: special, bos: 256, eos: 258, add_bos: false, max_digits: 3, eog: [] }
+}
+
+priv fn api_t_host() -> Host {
+    Host { tok: api_t_tok(), style: bcpp.ChatStyle.ChatMl, model: "m", no_think: false, ctx: 512, widest: 64, backend: Backend.Lfm3 }
+}
+
+priv fn api_t_completion_says(body: str) -> str {
+    let h = api_t_host()
+    try { let _a = openai_completion_ask(h, parse_body(std.bytes.of_str(body))?, 1)?; "ok" } catch { Refused { message, .. } => message }
+}
+
+priv fn api_t_response_says(body: str) -> str {
+    let h = api_t_host()
+    try { let _a = openai_response_ask(h, parse_body(std.bytes.of_str(body))?, 1)?; "ok" } catch { Refused { message, .. } => message }
+}
+
+priv fn api_t_text_at(v: std.json.Value, path: [str]) -> str {
+    let cur = v.clone()
+    for p in path {
+        if cur.is_array() { cur = cur.at(std.num.parse_u64(p) ?? 0) ?? std.json.Value.Null } else { cur = cur.get(p) ?? std.json.Value.Null }
+    }
+    cur.as_str() ?? cur.encode()
+}
+
+priv fn api_t_stream_json(r: Reply) -> Vec<std.json.Value> fails { std.json.Bad, std.Malformed } {
+    let out: Vec<std.json.Value> = []
+    for line in (r.out.to_str()?).lines() {
+        if line.starts_with("data: {") { out.push(std.json.Value.parse(line[6..line.len()].clone())?) }
+    }
+    out
+}
+
+test "LFM3 completions request validation and defaults" {
+    let h = api_t_host()
+    let a = openai_completion_ask(h, parse_body(std.bytes.of_str("{\"model\":\"m\",\"prompt\":\"Hello\",\"max_tokens\":7,\"temperature\":0.2,\"top_p\":0.8,\"stop\":[\"END\"],\"seed\":42,\"stream\":true,\"stream_options\":{\"include_usage\":true}}"))?, 99)?
+    assert a.max_tokens == 7 && a.stream && a.usage
+    assert a.sp.temperature == 0.2f32 && a.sp.top_p == 0.8f32 && a.sp.seed == 42
+    assert a.stops == ["END"]
+    assert a.tools == ToolStyle.Off && a.names.is_empty() && !a.enable_thinking
+    assert a.prompt.len() == 5
+    let defaults = openai_completion_ask(h, parse_body(std.bytes.of_str("{\"prompt\":\"hi\"}"))?, 1)?
+    assert defaults.max_tokens == 0 && !defaults.stream && !defaults.usage && defaults.sp.seed == 1
+    assert api_t_completion_says("{\"prompt\":\"\"}") == "the prompt is empty"
+    assert api_t_completion_says("{}") == "prompt is missing"
+    assert api_t_completion_says("{\"prompt\":[\"a\"]}") == "prompt arrays are not supported, send one string prompt"
+    assert api_t_completion_says("{\"prompt\":3}") == "prompt must be a string"
+    assert api_t_completion_says("{\"prompt\":\"hi\",\"echo\":true}") == "echo is not supported"
+    assert api_t_completion_says("{\"prompt\":\"hi\",\"logprobs\":1}") == "logprobs is not supported"
+    assert api_t_completion_says("{\"prompt\":\"hi\",\"suffix\":\"x\"}") == "suffix is not supported"
+    assert api_t_completion_says("{\"prompt\":\"hi\",\"tools\":[]}").contains("tools are not supported")
+    assert api_t_completion_says("{\"prompt\":\"hi\",\"n\":2}") == "n above 1 is not supported"
+    assert api_t_completion_says("{\"prompt\":\"hi\",\"best_of\":2}") == "best_of above 1 is not supported"
+    for extra in ["\"max_tokens\":0", "\"max_tokens\":-1", "\"max_tokens\":1.5", "\"temperature\":-1", "\"top_p\":2", "\"stop\":[1]", "\"stream\":1"] {
+        assert api_t_completion_says("{\"prompt\":\"hi\",$extra}") != "ok"
+    }
+    let long: str = ""
+    for _i in 0u64..520 { long.push("a") }
+    assert api_t_completion_says("{\"prompt\":\"$long\"}").contains("tokens, more than the context size of 512")
+}
+
+test "LFM3 responses request validation and input mapping" {
+    let h = api_t_host()
+    let msgs: Vec<bcpp.ChatMsg> = [bcpp.ChatMsg { role: bcpp.ChatRole.User, text: "hi" }]
+    let a = openai_response_ask(h, parse_body(std.bytes.of_str("{\"model\":\"m\",\"input\":\"hi\"}"))?, 5)?
+    assert a.prompt == build_prompt(h, msgs, [], false)?
+    assert a.max_tokens == 0 && !a.stream && a.sp.seed == 5 && a.enable_thinking && a.tools == ToolStyle.Off
+
+    let b = openai_response_ask(h, parse_body(std.bytes.of_str("{\"instructions\":\"Be brief.\",\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"a\"},{\"type\":\"output_text\",\"text\":\"b\"}]}],\"max_output_tokens\":9,\"temperature\":0.1,\"top_p\":0.9,\"stream\":true,\"reasoning\":{}}"))?, 5)?
+    let msgs2: Vec<bcpp.ChatMsg> = [
+        bcpp.ChatMsg { role: bcpp.ChatRole.System, text: "Be brief." },
+        bcpp.ChatMsg { role: bcpp.ChatRole.User, text: "a\nb" },
+    ]
+    assert b.prompt == build_prompt(h, msgs2, [], false)?
+    assert b.max_tokens == 9 && b.stream && b.sp.temperature == 0.1f32 && b.sp.top_p == 0.9f32
+
+    let c = openai_response_ask(h, parse_body(std.bytes.of_str("{\"input\":\"x\",\"max_output_tokens\":5,\"max_tokens\":11}"))?, 1)?
+    assert c.max_tokens == 5
+    let d = openai_response_ask(h, parse_body(std.bytes.of_str("{\"input\":\"x\",\"max_tokens\":11}"))?, 1)?
+    assert d.max_tokens == 11
+
+    assert api_t_response_says("{}") == "input is missing"
+    assert api_t_response_says("{\"input\":[]}") == "input must not be empty"
+    assert api_t_response_says("{\"input\":\"\"}") == "input must not be empty"
+    assert api_t_response_says("{\"input\":3}") == "input must be a string or a list of message objects"
+    assert api_t_response_says("{\"input\":[3]}") == "input items must be message objects"
+    assert api_t_response_says("{\"input\":[{\"type\":\"function_call_output\"}]}").contains("function_call_output is not supported")
+    assert api_t_response_says("{\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_image\"}]}]}").contains("input_image is not supported")
+    assert api_t_response_says("{\"input\":\"hi\",\"instructions\":3}") == "instructions must be a string"
+    assert api_t_response_says("{\"input\":\"hi\",\"reasoning\":1}") == "reasoning must be an object"
+    assert api_t_response_says("{\"input\":\"hi\",\"previous_response_id\":\"r\"}").contains("previous_response_id is not supported")
+    assert api_t_response_says("{\"input\":\"hi\",\"conversation\":\"c\"}").contains("conversation is not supported")
+    assert api_t_response_says("{\"input\":\"hi\",\"tools\":[{\"type\":\"web_search\"}]}") == "only function tools are supported"
+    assert api_t_response_says("{\"input\":\"hi\",\"tool_choice\":\"required\"}") == "tool_choice must be auto or none"
+    for extra in ["\"max_output_tokens\":0", "\"max_tokens\":0", "\"temperature\":-1", "\"top_p\":2", "\"stream\":1", "\"tools\":3"] {
+        assert api_t_response_says("{\"input\":\"hi\",$extra}") != "ok"
+    }
+
+    let e = openai_response_ask(h, parse_body(std.bytes.of_str("{\"input\":\"hi\",\"tools\":[{\"type\":\"function\",\"name\":\"add\",\"description\":\"Add\",\"parameters\":{\"type\":\"object\"}}]}"))?, 1)?
+    assert e.tools == ToolStyle.Tagged && e.names == ["add"]
+    let text = std.text.from_utf8_slice(h.tok.decode(e.prompt)) ?? ""
+    assert text.contains("<tools>") && text.contains("\"name\": \"add\"")
+    let off = openai_response_ask(h, parse_body(std.bytes.of_str("{\"input\":\"hi\",\"tools\":[{\"type\":\"function\",\"name\":\"add\"}],\"tool_choice\":\"none\"}"))?, 1)?
+    assert off.tools == ToolStyle.Off && off.names.is_empty()
+}
+
+test "LFM3 completions replies have the documented shape" {
+    let one = Reply.new(Api.Completion, false, false, "t", "m\"x", 7, 5)
+    one.event(Ev.Text("hi"))
+    one.made = 2
+    one.end(Finish.Length)
+    let body = one.out.to_str()?
+    let j = std.json.Value.parse(body)?
+    assert api_t_text_at(j, ["id"]) == "cmpl-t"
+    assert api_t_text_at(j, ["object"]) == "text_completion"
+    assert api_t_text_at(j, ["model"]) == "m\"x"
+    assert api_t_text_at(j, ["choices", "0", "text"]) == "hi"
+    assert api_t_text_at(j, ["choices", "0", "index"]) == "0"
+    assert api_t_text_at(j, ["choices", "0", "finish_reason"]) == "length"
+    assert body.contains("\"logprobs\":null")
+    assert api_t_text_at(j, ["usage", "prompt_tokens"]) == "5"
+    assert api_t_text_at(j, ["usage", "completion_tokens"]) == "2"
+    assert api_t_text_at(j, ["usage", "total_tokens"]) == "7"
+
+    let r = Reply.new(Api.Completion, true, true, "t", "m", 7, 5)
+    r.begin()
+    r.event(Ev.Text("a"))
+    r.event(Ev.Text("b"))
+    r.made = 2
+    r.end(Finish.Stop)
+    let v = api_t_stream_json(r)?
+    assert v.len() == 5
+    assert api_t_text_at(v[0], ["object"]) == "text_completion"
+    assert api_t_text_at(v[0], ["choices", "0", "text"]) == ""
+    assert api_t_text_at(v[1], ["choices", "0", "text"]) == "a"
+    assert api_t_text_at(v[2], ["choices", "0", "text"]) == "b"
+    assert api_t_text_at(v[3], ["choices", "0", "finish_reason"]) == "stop"
+    assert api_t_text_at(v[4], ["usage", "total_tokens"]) == "7"
+    assert r.out.to_str()?.ends_with("data: [DONE]\n\n")
+}
+
+test "LFM3 responses replies have the documented shape" {
+    let one = Reply.new(Api.Response, false, false, "t", "m", 7, 5)
+    one.event(Ev.Think("plan"))
+    one.event(Ev.Text("hi"))
+    one.made = 3
+    one.end(Finish.Stop)
+    let j = std.json.Value.parse(one.out.to_str()?)?
+    assert api_t_text_at(j, ["id"]) == "resp_t"
+    assert api_t_text_at(j, ["object"]) == "response"
+    assert api_t_text_at(j, ["status"]) == "completed"
+    assert api_t_text_at(j, ["output", "0", "type"]) == "reasoning"
+    assert api_t_text_at(j, ["output", "0", "summary", "0", "text"]) == "plan"
+    assert api_t_text_at(j, ["output", "1", "type"]) == "message"
+    assert api_t_text_at(j, ["output", "1", "role"]) == "assistant"
+    assert api_t_text_at(j, ["output", "1", "content", "0", "type"]) == "output_text"
+    assert api_t_text_at(j, ["output", "1", "content", "0", "text"]) == "hi"
+    assert api_t_text_at(j, ["usage", "input_tokens"]) == "5"
+    assert api_t_text_at(j, ["usage", "output_tokens"]) == "3"
+    assert api_t_text_at(j, ["usage", "total_tokens"]) == "8"
+
+    let len = Reply.new(Api.Response, false, false, "t", "m", 7, 5)
+    len.event(Ev.Text("x"))
+    len.end(Finish.Length)
+    let lj = std.json.Value.parse(len.out.to_str()?)?
+    assert api_t_text_at(lj, ["status"]) == "incomplete"
+    assert api_t_text_at(lj, ["incomplete_details", "reason"]) == "max_output_tokens"
+
+    let r = Reply.new(Api.Response, true, false, "t", "m", 7, 5)
+    r.begin()
+    r.event(Ev.Think("plan "))
+    r.event(Ev.Think("step"))
+    r.event(Ev.Text("hi"))
+    r.event(Ev.Text("!"))
+    r.made = 4
+    r.end(Finish.Stop)
+    let body = r.out.to_str()?
+    let v = api_t_stream_json(r)?
+    let kinds: Vec<str> = [api_t_text_at(x, ["type"]) for x in v]
+    assert kinds == [
+        "response.created", "response.in_progress",
+        "response.output_item.added", "response.reasoning_summary_part.added",
+        "response.reasoning_summary_text.delta", "response.reasoning_summary_text.delta",
+        "response.reasoning_summary_text.done", "response.reasoning_summary_part.done",
+        "response.output_item.done",
+        "response.output_item.added", "response.content_part.added",
+        "response.output_text.delta", "response.output_text.delta",
+        "response.output_text.done", "response.content_part.done",
+        "response.output_item.done", "response.completed",
+    ]
+    assert api_t_text_at(v[0], ["sequence_number"]) == "0"
+    assert api_t_text_at(v[4], ["delta"]) == "plan "
+    assert api_t_text_at(v[5], ["delta"]) == "step"
+    assert api_t_text_at(v[6], ["text"]) == "plan step"
+    assert api_t_text_at(v[11], ["delta"]) == "hi"
+    assert api_t_text_at(v[13], ["text"]) == "hi!"
+    assert api_t_text_at(v[15], ["item", "content", "0", "text"]) == "hi!"
+    assert api_t_text_at(v[16], ["response", "status"]) == "completed"
+    assert api_t_text_at(v[16], ["response", "output", "0", "summary", "0", "text"]) == "plan step"
+    assert api_t_text_at(v[16], ["response", "output", "1", "content", "0", "text"]) == "hi!"
+    assert api_t_text_at(v[16], ["response", "usage", "total_tokens"]) == "9"
+    assert body.contains("event: response.completed\ndata: ")
+    assert !body.contains("[DONE]")
+
+    let plain = Reply.new(Api.Response, true, false, "t", "m", 7, 5)
+    plain.begin()
+    plain.event(Ev.Text("x"))
+    plain.end(Finish.Stop)
+    let pv = api_t_stream_json(plain)?
+    assert pv.len() == 9
+    let pk: Vec<str> = [api_t_text_at(x, ["type"]) for x in pv]
+    assert pk[0] == "response.created" && pk[2] == "response.output_item.added" && pk[8] == "response.completed"
+}
+
+test "LFM3 responses function calls render as output items" {
+    let one = Reply.new(Api.Response, false, false, "t", "m", 7, 5)
+    one.event(Ev.Text("call"))
+    one.event(Ev.Call { name: "add", args: "{\"a\":1}" })
+    one.end(Finish.Stop)
+    let j = std.json.Value.parse(one.out.to_str()?)?
+    assert api_t_text_at(j, ["output", "1", "type"]) == "function_call"
+    assert api_t_text_at(j, ["output", "1", "id"]) == "fc_t_0"
+    assert api_t_text_at(j, ["output", "1", "call_id"]) == "call_t_0"
+    assert api_t_text_at(j, ["output", "1", "name"]) == "add"
+    assert api_t_text_at(j, ["output", "1", "arguments"]) == "{\"a\":1}"
+
+    let r = Reply.new(Api.Response, true, false, "t", "m", 7, 5)
+    r.begin()
+    r.event(Ev.Text("call"))
+    r.event(Ev.Call { name: "add", args: "{\"a\":1}" })
+    r.end(Finish.Stop)
+    let v = api_t_stream_json(r)?
+    let kinds: Vec<str> = [api_t_text_at(x, ["type"]) for x in v]
+    assert kinds.contains("response.function_call_arguments.delta")
+    assert kinds.contains("response.function_call_arguments.done")
+    assert kinds[kinds.len() - 1] == "response.completed"
+    let last = v[v.len() - 1]
+    assert api_t_text_at(last, ["response", "output", "1", "type"]) == "function_call"
+    assert api_t_text_at(last, ["response", "output", "1", "name"]) == "add"
+}
