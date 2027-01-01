@@ -208,7 +208,7 @@ tests/fixtures/d1/                   d1 request fixtures with expected answers
 - No bundled tokenizer/model weights; prompts are tokenised from GGUF metadata.
 - Server has no authentication or TLS, binds `127.0.0.1` only, has no queue timeout or
   `Retry-After`, and `--allow-origin` exposes the unauthenticated local API; bodies are
-  capped at 16 MiB and request structure is bounded (see [`docs/LFM3.md`](docs/LFM3.md) Server limits). LFM3 serves one request at a time.
+  capped at 16 MiB and request structure is bounded (see [`docs/LFM3.md`](docs/LFM3.md) Server limits). LFM3 serves one request at a time and its prefix cache keeps one full exact checkpoint (up to ~400 MiB at 32K context).
 
 ## Credits and license
 

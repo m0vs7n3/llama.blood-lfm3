@@ -63,6 +63,13 @@ Anonymous):
 Before zero-copy import + lazy d1 scratch these were ~1907-2125 MiB (the file was copied
 in full and d1 scratch was ctx-sized). `--json` reports `model_bytes` and `peak_rss_kib`.
 
+Exact state checkpoints (`Lfm3Graph.export_state` / `import_state`, used by `--cache-dir`
+and the server prefix cache) allocate one `Bytes` buffer sized to
+`LFM3_CKPT_HEADER + payload_len`; each GPU read lands directly at its final checkpoint
+offset, and `import_state` writes borrowed payload slices without per-part copies. The
+format, header fields, and validation checks are unchanged. The server keeps one full
+exact prefix snapshot in memory (tens of MiB at 4K context, ~400 MiB at 32K FP16).
+
 ## Opt-in Q8_0 KV cache (`--kv-q8`)
 
 `bcpp lfm3 MODEL ... --kv-q8` switches the KV cache (Vulkan, `head_dim == 128` only; default

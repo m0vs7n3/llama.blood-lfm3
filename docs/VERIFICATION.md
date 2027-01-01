@@ -201,10 +201,35 @@ CPU-only verification of defense-in-depth request validation on branch
 - `python3 -m py_compile` on 36 tracked Python files: PASS.
 - `python3 tools/bullshit_scan.py --self-test`: `self-test OK (22 fixture findings)`;
   `python3 tools/bullshit_scan.py . --check`: `findings=0 suppressed=18`.
-- Hand-written source LOC: 34,286 (207 files; +275 from 34,011 at base) plus the
-  597-LOC scanner = 34,883 including scanner; still below the 35,234 target.
+- Hand-written source LOC: 34,290 (207 files; +279 from 34,011 at base) plus the
+  597-LOC scanner = 34,887 including scanner; still below the 35,234 target.
   README remains 220 lines.
 
 No model weights or GPU were used, so model-backed server e2e for the new
 structural 400 responses was not re-run here; unit tests call the parsers
 directly and reuse the existing route error-envelope code.
+
+## Checkpoint host-copy optimization (2027-01-01)
+
+CPU-only verification on `improve/prefix-cache-perf` (base `db28ec2`):
+- `blood check`: ok.
+- `blood test src -k lfm3 -k d1 --release`: 18/18 PASS.
+- `blood test server -k "LFM3" --release`: 22/22 PASS.
+- `blood build bcpp.main --release -o bcpp` and
+  `blood build llama_blood_server.main --release -o llama-blood-server`: PASS.
+- `bash tools/build_vulkan.sh`: 65 kernels PASS.
+- `python3 -m py_compile` on tracked Python files: PASS.
+- `python3 tools/bullshit_scan.py --self-test`: `self-test OK (22 fixture findings)`;
+  `python3 tools/bullshit_scan.py . --check`: `findings=0 suppressed=18`.
+
+Model check on LFM3-1.7B-Cyber (Vulkan, shared GPU lock; base vs optimized binary):
+- `bcpp lfm3 MODEL --file tests/prompts/shared_3072.txt -n 1 --ctx 4096 --cache-dir DIR`
+  wrote byte-identical 46,862,560-byte cache files (`cmp`), with identical `prompt_ids`
+  and tokens `[14527]`.
+- `bcpp lfm3 MODEL --chat --no-think --prompt "Hello" -n 2 --ctx 512 --cache-dir DIR`
+  wrote byte-identical 6,557,920-byte cache files (`cmp`), with identical `tokens`
+  `[207, 35808]` and `content`.
+- Prefill wall time stayed GPU-bound (6.70-6.76 s at 3,292 tokens; run noise), so no
+  TTFT speedup is claimed. Peak RSS in the saved 3,292-token pair was 1,273,504 KiB
+  (optimized) vs 1,322,368 KiB (base); single sample only. A 32K export benchmark was
+  not run (host memory was tight); the checkpoint format and validation are unchanged.
