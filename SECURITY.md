@@ -54,5 +54,13 @@ Usually out of scope:
   untrusted network; use a local reverse proxy if remote access is required.
 - `--kv-cache-dir` creates cache directories mode 0700 and files mode 0600;
   cached KV values can reveal prompts, so delete the directory to forget them.
+- The LFM3 SSD checkpoint cache accepts only its canonical lowercase-hex
+  shard and file names, refuses symlinks and non-regular entries on load, save,
+  invalidate and eviction, ignores foreign files and directories, and evicts
+  only canonical cache files.
+- `tests/fetch_models_v2.sh` and `tests/make_models_v2.sh` use a restrictive
+  umask, create private temporary files in the destination directory with
+  cleanup traps, reject symlink or non-regular target and part paths, and
+  publish the final file only after verification and atomic rename.
 - CLI inference (`bcpp`) declares no network capability; only the separate
   server binary links the HTTP/TLS packages.
