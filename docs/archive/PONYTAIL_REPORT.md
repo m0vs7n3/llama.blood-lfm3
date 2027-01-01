@@ -3,7 +3,7 @@
 ## Provenance and method
 
 - Scope: git-tracked hand-written source and documentation in this repository.
-  W0 reference commit `b037f29`; final source commit `f073e18` (later
+  W0 reference commit `b037f29`; final source commit `faf179a` (later
   docs-only commits do not change source counts).
 - LOC definition: physical lines in git-tracked `.blood`, `.c`, `.h`, `.cpp`,
   `.hpp`, `.m`, `.mm`, `.metal`, `.cu`, `.cuh`, `.comp`, `.inc`, `.glsl`, `.py`,
@@ -27,20 +27,20 @@
 
 | Metric | W0 | Final |
 |---|---:|---:|
-| Hand-written LOC | 41,452 LOC | 32,579 LOC |
-| Hand-written LOC incl. scanner (204 files, final tree) | 41,452 LOC | 33,176 LOC (19.97% saved — PASS) |
-| Source files | 179 | 203 |
+| Hand-written LOC | 41,452 LOC | 32,721 LOC |
+| Hand-written LOC incl. scanner (205 files, final tree) | 41,452 LOC | 33,318 LOC (19.62% saved — PASS) |
+| Source files | 179 | 204 |
 | README lines | 200 lines | 220 lines |
-| All Markdown lines | 2,048 lines | 2,705 lines |
+| All Markdown lines | 2,048 lines | 2,740 lines |
 | Duplicate function groups / raw repeated-body lines | 64 / 3,377 | 22 / 88 |
 | Repeated 5-line windows / upper duplicate lines | 898 / 39,830 | 80 / 1,165 |
 | Dead private symbols | 2 | 0 |
 | Documentation duplicate lines / paragraphs | 1 / 0 | 2 / 0 |
 | Comment/LOC ratio | 3.6 percent | 4.7 percent |
 
-Saved 8,873 LOC (21.41% of baseline), 2,655 LOC below the target. Status:
+Saved 8,731 LOC (21.06% of baseline), 2,513 LOC below the target. Status:
 **PASS**. Including the mandated 597-LOC audit scanner, the final tree is
-33,176 LOC (19.97% saved), still 2,058 LOC below target — **PASS**.
+33,318 LOC (19.62% saved), still 1,916 LOC below target — **PASS**.
 
 Verification evidence retained: 16/16 Blood unit tests (`lfm3`/`d1`), 9/9 LFM3
 server tests, and greedy parity 20/20 for official LFM3-1.7B FP16, 20/20 for
@@ -53,9 +53,9 @@ Cyber FP16, 20/20 for official with `--kv-q8`, and 17/20 for Cyber with
   calibrated readouts and parsers; one cohesive module tied to oracle fixtures.
 - `src/vulkan_bridge.c`: 2,060 -> 2,075 LOC — complete `bc_*` Vulkan ABI,
   loader and kernel contracts in one C translation unit.
-- `src/cpu_bridge.c`: 1,933 -> 1,916 LOC — scalar CPU reference kernels for
+- `src/cpu_bridge.c`: 1,933 -> 1,919 LOC — scalar CPU reference kernels for
   parity and fallback builds.
-- `src/lfm3.blood`: 1,465 -> 1,428 LOC — LFM3 loader/graph, quantized KV,
+- `src/lfm3.blood`: 1,465 -> 1,426 LOC — LFM3 loader/graph, quantized KV,
   checkpoint export/import and BLAKE3 prefix cache.
 - `server/lfm3.blood`: 706 -> 704 LOC — LFM3 server request/streaming path.
 
