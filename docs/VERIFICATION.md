@@ -45,6 +45,36 @@ Clean clone at `0de17a5`; no local artifacts; `git status --short` clean after a
 | d1 4 fixtures vs pre-change `b037f29` | **PASS** stdout byte-identical on all 4 | req1 1,137.8 MiB / 0.743 s; req2 1,129.7 MiB / 0.753 s; req3 1,138.9 MiB / 0.764 s; req4 1,139.3 MiB / 0.794 s; anon 46.0–50.5 MiB; limits RSS<=1,350,000 kB, wall<=0.9 s |
 | Memory official / Cyber Hello n=8 ctx4096 | **PASS** peak RSS 1,224.4 / 1,223.3 MiB, anon 50.2 / 49.1 MiB | limits 1.45 GB / 300 MB |
 
+## Split-K decode threshold fix (2027-01-01)
+
+Audit finding: `lfm3_attn_dec.comp` and `lfm3_attn_dec_q8.comp` selected 4 splits at `total0 >= 384`
+while host `lf_dec_splits` had been aligned to `total >= 512` in `f073e18`, and the recorded
+template grid was sized from `template_splits`. Verification on this base showed the host
+`use_dec` gate (`total >= 512`) kept positions 384..511 on the generic attention path, so a
+380-token prompt generating 160 tokens matched the llama-server oracle exactly even before the
+fix; the 384 shader band was a latent mismatch, not a live token error through the CLI path.
+The non-template Vulkan fallback did fail once exercised (`--no-template`): decode attention
+did not bind positions (binding 5) and ran the merge dispatch on the compute pipeline.
+
+Fix:
+- Both Vulkan decode attention shaders now use the host bands 512/1536/4096 (4/8/16 splits);
+  `use_dec` is gated by `splits > 1u32` instead of a separate literal 512.
+- Template and non-template paths share `enc_attn_bufs` (always binds positions) and always
+  dispatch the phase-1 merge pipeline; merge pipelines are created even when templates are
+  unavailable, and the CPU bridge contract accepts the positions buffer argument.
+- Added diagnostic `--no-template` and regression test `tests/check_lfm3_splitk_boundary.py`
+  (fixed 380-token prompt from `tests/prompts/splitk_boundary.txt`, 160 greedy tokens, committed
+  llama-server oracle in `tests/expected/lfm3_splitk_boundary.json`). It checks source band
+  equality and runs FP16/Q8_0 x template/no-template, all exact.
+
+Evidence (2027-01-01 UTC, official LFM3-1.7B-Q4_K_M, Vulkan/aarch64, single GPU process under
+the shared GPU lock):
+- `tests/check_lfm3_splitk_boundary.py --self-test`: `SPLITK_BOUNDARY SELFTEST PASS`.
+- `tests/check_lfm3_splitk_boundary.py MODEL ./bcpp`: 4/4 cases `SPLITK_BOUNDARY PASS`.
+- `blood check`: ok; `blood test src -k lfm3 -k d1 --release`: 16/16; `blood test server -k "LFM3" --release`: 9/9.
+- `check_lfm3_parity.py --oracle oracle_official_g10.json`: 20/20 exact; `check_lfm3_replay.py`: PASS.
+- `bullshit_scan.py . --check`: `findings=0 suppressed=18`.
+
 ## Benchmarks — `shared_3072` (3,292 tokens, n=32, ctx=4096, rounds=3, warmup=1)
 
 Median of 3 measured rounds after warmup; tokens stable and equal to the committed baseline JSON

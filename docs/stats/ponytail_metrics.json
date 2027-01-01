@@ -65,12 +65,12 @@
     {
       "path": "src/cpu_bridge.c",
       "w0": 1933,
-      "final": 1916
+      "final": 1919
     },
     {
       "path": "src/lfm3.blood",
       "w0": 1465,
-      "final": 1428
+      "final": 1426
     },
     {
       "path": "server/lfm3.blood",
@@ -84,6 +84,7 @@
     "parity_official_fp16": "20/20",
     "parity_cyber_fp16": "20/20",
     "parity_official_kv_q8": "20/20",
-    "parity_cyber_kv_q8": "17/20"
+    "parity_cyber_kv_q8": "17/20",
+    "splitk_boundary_official_fp16_q8": "4/4"
   }
 }

@@ -872,8 +872,11 @@ static int bc_kernel_contract(const char *s, const uint32_t consts[5], bc_pipe *
         return 1;
     }
     if (strcmp(s, "lfm3_attn") == 0 || strcmp(s, "lfm3_attn_dec") == 0) {
-        contract_begin(p, KK_LFM3_ATTN, 5, 1u << 4, 0, 1024);
+        // Arg 5 carries the positions buffer for the Vulkan shaders; the CPU kernel reads
+        // pos0 from arg 4 params, but accepts the same binding so host encoding is shared.
+        contract_begin(p, KK_LFM3_ATTN, 6, 1u << 4, 0, 1024);
         p->arg_bytes[4] = 32;
+        p->arg_bytes[5] = 8;
         return 1;
     }
     if (strcmp(s, "d1_attn") == 0) {

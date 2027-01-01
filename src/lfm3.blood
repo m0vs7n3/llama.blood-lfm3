@@ -498,8 +498,7 @@ pub fn Lfm3Graph.open_with(g: Gpu, m: Lfm3Model, max_ctx: u32, kv_q8: bool) -> L
     let attn_q4_pipe = g.pipeline("lfm3_attn_q4", zero5)?
     let attn_dec_pipe = g.pipeline("lfm3_attn_dec", zero5)?
     let template_ok: bool = try { let te = g.begin_persist()?; te.drop_template()?; true } catch { GpuError { .. } => false }
-    let attn_dec_merge_pipe = attn_dec_pipe
-    if template_ok { attn_dec_merge_pipe = g.pipeline("lfm3_attn_dec", [1u32, 0, 0, 0, 0])? }
+    let attn_dec_merge_pipe = g.pipeline("lfm3_attn_dec", [1u32, 0, 0, 0, 0])?
     let attn_q8_pipe: Option<Pipe> = .None
     let attn_q4_q8_pipe: Option<Pipe> = .None
     let attn_dec_q8_pipe: Option<Pipe> = .None
@@ -515,15 +514,12 @@ pub fn Lfm3Graph.open_with(g: Gpu, m: Lfm3Model, max_ctx: u32, kv_q8: bool) -> L
         let r2: Option<Pipe> = try { .Some(g.pipeline("lfm3_attn_q4_q8", zero5)?) } catch { GpuError { .. } => res_q8_pipe }
         let r3: Option<Pipe> = try { .Some(g.pipeline("lfm3_attn_dec_q8", zero5)?) } catch { GpuError { .. } => res_q8_pipe }
         let r4: Option<Pipe> = try { .Some(g.pipeline("lfm3_kv_store_q8", zero5)?) } catch { GpuError { .. } => res_q8_pipe }
-        if r2 is .None || r3 is .None || r4 is .None { fail GpuError { message: "q8 KV kernels missing" } }
+        let r5: Option<Pipe> = try { .Some(g.pipeline("lfm3_attn_dec_q8", [1u32, 0, 0, 0, 0])?) } catch { GpuError { .. } => res_q8_pipe }
+        if r2 is .None || r3 is .None || r4 is .None || r5 is .None { fail GpuError { message: "q8 KV kernels missing" } }
         attn_q4_q8_pipe = r2
         attn_dec_q8_pipe = r3
         kv_q8_pipe = r4
-        attn_dec_q8_merge_pipe = attn_dec_q8_pipe
-        if template_ok {
-            let r5: Option<Pipe> = try { .Some(g.pipeline("lfm3_attn_dec_q8", [1u32, 0, 0, 0, 0])?) } catch { GpuError { .. } => res_q8_pipe }
-            attn_dec_q8_merge_pipe = r5
-        }
+        attn_dec_q8_merge_pipe = r5
     }
 
     let e = c.n_embd.to_u64()
@@ -675,6 +671,14 @@ priv fn Lfm3Graph.mm_enc(gr: Lfm3Graph, e: Enc, t: TensorRef, x: Buf, y: Buf, n:
     else { gr.mm_pre.enc(e, gr.w, t, lfm3_at(x, 0), lfm3_at(y, 0), n)? }
 }
 
+priv fn Lfm3Graph.enc_attn_bufs(gr: Lfm3Graph, enc: Enc, k_cache: Buf, v_cache: Buf, cache_off: u64) needs { GpuSys } fails { GpuError } {
+    enc.buf(0, gr.qr, 0)?
+    enc.buf(1, k_cache, cache_off)?
+    enc.buf(2, v_cache, cache_off)?
+    enc.buf(3, gr.att, 0)?
+    enc.buf(5, gr.positions, 0)?
+}
+
 /// Runs layers `0..24` for `n` rows at `pos0`, optionally writing the head for a single row.
 priv fn Lfm3Graph.enc_forward(gr: Lfm3Graph, enc: Enc, n: u32, pos0: u32, head: bool) needs { GpuSys } fails { GpuError } {
     let c = gr.config
@@ -750,7 +754,7 @@ priv fn Lfm3Graph.enc_forward(gr: Lfm3Graph, enc: Enc, n: u32, pos0: u32, head: 
             // runtime params and it indexes slots by j % cap), so SWA layers join once
             // their window is full.
             let use_dec = n == 1 && (ly.kind == LFM3_FULL || (ly.kind == LFM3_SWA && window > 0u32 && total >= window))
-                && c.heads == c.kv_heads * 4 && c.head_dim == 128 && total >= 512u32
+                && c.heads == c.kv_heads * 4 && c.head_dim == 128 && splits > 1u32
             let attn_pipe_sel = gr.attn_pipe
             if gr.kv_q8 {
                 attn_pipe_sel = match gr.attn_q8_pipe { .Some(pp) => pp, .None => fail GpuError { message: "q8 attention pipeline missing" } }
@@ -765,26 +769,17 @@ priv fn Lfm3Graph.enc_forward(gr: Lfm3Graph, enc: Enc, n: u32, pos0: u32, head: 
                     match gr.attn_dec_q8_pipe { .Some(pp) => pp, .None => fail GpuError { message: "q8 decode attention pipeline missing" } }
                 } else { gr.attn_dec_pipe }
                 enc.pipe(dec_pipe)?
-                enc.buf(0, gr.qr, 0)?
-                enc.buf(1, k_cache, cache_off)?
-                enc.buf(2, v_cache, cache_off)?
-                enc.buf(3, gr.att, 0)?
-                if gr.template_ok { enc.buf(5, gr.positions, 0)? }
+                gr.enc_attn_bufs(enc, k_cache, v_cache, cache_off)?
                 enc.params(4, [flags, c.heads, c.kv_heads, c.head_dim, cap, pos0, window, scale.to_bits()])?
                 enc.dispatch([dgx, 1u32, 1u32], [256u32, 1u32, 1u32])?
                 enc.barrier()?
-                if gr.template_ok {
-                    // bc_enc_pipeline clears slot bindings; rebind for the merge pipe.
-                    let merge_pipe = if gr.kv_q8 {
-                        match gr.attn_dec_q8_merge_pipe { .Some(pp) => pp, .None => fail GpuError { message: "q8 decode merge pipeline missing" } }
-                    } else { gr.attn_dec_merge_pipe }
-                    enc.pipe(merge_pipe)?
-                    enc.buf(0, gr.qr, 0)?
-                    enc.buf(1, k_cache, cache_off)?
-                    enc.buf(2, v_cache, cache_off)?
-                    enc.buf(3, gr.att, 0)?
-                    enc.buf(5, gr.positions, 0)?
-                }
+                // bc_enc_pipeline clears slot bindings; rebind for the merge pipe. The merge
+                // phase runs for the non-template fallback too, not only recorded steps.
+                let merge_pipe = if gr.kv_q8 {
+                    match gr.attn_dec_q8_merge_pipe { .Some(pp) => pp, .None => fail GpuError { message: "q8 decode merge pipeline missing" } }
+                } else { gr.attn_dec_merge_pipe }
+                enc.pipe(merge_pipe)?
+                gr.enc_attn_bufs(enc, k_cache, v_cache, cache_off)?
                 enc.params(4, [flags | (1u32 << 24u32), c.heads, c.kv_heads, c.head_dim, cap, pos0, window, scale.to_bits()])?
                 enc.dispatch([c.heads, 1u32, 1u32], [256u32, 1u32, 1u32])?
             } else if window == 0u32 && n >= 4u32 && c.head_dim == 128u32 {
@@ -800,11 +795,7 @@ priv fn Lfm3Graph.enc_forward(gr: Lfm3Graph, enc: Enc, n: u32, pos0: u32, head: 
                 enc.dispatch([((n + 3u32) / 4u32) * c.heads, 1u32, 1u32], [256u32, 1u32, 1u32])?
             } else {
                 enc.pipe(attn_pipe_sel)?
-                enc.buf(0, gr.qr, 0)?
-                enc.buf(1, k_cache, cache_off)?
-                enc.buf(2, v_cache, cache_off)?
-                enc.buf(3, gr.att, 0)?
-                if gr.template_ok { enc.buf(5, gr.positions, 0)? }
+                gr.enc_attn_bufs(enc, k_cache, v_cache, cache_off)?
                 enc.params(4, [n, c.heads, c.kv_heads, c.head_dim, cap, pos0, window, scale.to_bits()])?
                 enc.dispatch([n * c.heads, 1u32, 1u32], [256u32, 1u32, 1u32])?
             }
@@ -1077,6 +1068,7 @@ pub fn Lfm3Graph.prefill(mut gr: Lfm3Graph, tokens: [u32]) needs { GpuSys } fail
 }
 
 /// Split-K launch bands for decode attention, by total tokens so far.
+/// Must match the `splits` formula in kernels/vulkan/lfm3_attn_dec[_q8].comp.
 priv fn lf_dec_splits(total: u32) -> u32 {
     if total >= 4096u32 { 16u32 } else if total >= 1536u32 { 8u32 } else if total >= 512u32 { 4u32 } else { 1u32 }
 }
@@ -1122,6 +1114,9 @@ pub fn Lfm3Graph.last_token(gr: Lfm3Graph) -> u32 needs { GpuSys } fails { GpuEr
 pub fn Lfm3Graph.logits(gr: Lfm3Graph) -> Vec<f32> needs { GpuSys } fails { GpuError } {
     lfm3_read_f32(gr.logits, gr.config.n_vocab.to_u64())?
 }
+
+/// Disables persistent-template replay for diagnostics/regression tests (step encodes normally).
+priv fn Lfm3Graph.set_no_template(mut gr: Lfm3Graph) { gr.template_ok = false }
 
 pub fn Lfm3Graph.set_eog(mut gr: Lfm3Graph, ids: Vec<u32>) fails { GpuError } {
     for id in ids { if id >= gr.config.n_vocab { fail GpuError { message: "end-of-generation token $id is outside vocabulary" } } }
@@ -1204,7 +1199,7 @@ priv fn lfm3_parse_tools_file(file: str) -> Vec<str> needs { std.sys.Fs } fails 
 /// passed; --chat uses the exact Cyber ChatML/tool template and LFM3 sampling defaults
 /// (T=0.1, top_k=50, repeat=1.1) unless overridden.
 pub fn lfm3_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails { GpuError } {
-    let usage = "usage: blood_cpp lfm3 MODEL (--prompt TEXT | --file FILE) -n N [--ctx N] [--chat] [--system TEXT] [--no-think] [--tools FILE] [--preserve-thinking] [--stop TEXT] [--temp T] [--top-k K] [--top-p P] [--min-p P] [--repeat-penalty R] [--repeat-last-n N] [--seed S] [--ignore-eos] [--json] [--kv-q8] [--cache-dir DIR] [--cache-limit N] [--cache-reserve N]\n  LFM3 generation on Vulkan/CPU; --ctx defaults to 4096 tokens. Raw prompts are greedy unless a sampling flag is given; --chat defaults to T=0.1, top-k 50, repeat penalty 1.1. --kv-q8 uses an opt-in Q8_0 KV cache (Vulkan only, head_dim 128; 132 B vs 256 B per head/slot, ~1.94x smaller; default FP16). --cache-dir enables the BLAKE3 SSD checkpoint cache."
+    let usage = "usage: blood_cpp lfm3 MODEL (--prompt TEXT | --file FILE) -n N [--ctx N] [--chat] [--system TEXT] [--no-think] [--tools FILE] [--preserve-thinking] [--stop TEXT] [--temp T] [--top-k K] [--top-p P] [--min-p P] [--repeat-penalty R] [--repeat-last-n N] [--seed S] [--ignore-eos] [--json] [--kv-q8] [--no-template] [--cache-dir DIR] [--cache-limit N] [--cache-reserve N]\n  LFM3 generation on Vulkan/CPU; --ctx defaults to 4096 tokens. Raw prompts are greedy unless a sampling flag is given; --chat defaults to T=0.1, top-k 50, repeat penalty 1.1. --kv-q8 uses an opt-in Q8_0 KV cache (Vulkan only, head_dim 128; 132 B vs 256 B per head/slot, ~1.94x smaller; default FP16). --cache-dir enables the BLAKE3 SSD checkpoint cache."
     if args.len() < 2 { fail GpuError { message: usage } }
     let model_path = args[1].clone()
     let prompt: str = ""
@@ -1228,6 +1223,7 @@ pub fn lfm3_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails {
     let cache_limit: u64 = 8_000_000_000
     let cache_reserve: u64 = 10_000_000_000
     let kv_q8 = false
+    let no_template = false
     let sp = lfm3_chat_params()
     let sampling_any = false
     let have_seed = false
@@ -1240,6 +1236,7 @@ pub fn lfm3_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails {
         else if f == "--no-think" { no_think = true }
         else if f == "--preserve-thinking" { preserve_thinking = true }
         else if f == "--kv-q8" { kv_q8 = true }
+        else if f == "--no-template" { no_template = true }
         else if i + 1 < args.len() {
             let v = args[i + 1].clone()
             if f == "--prompt" { prompt = v; have_prompt = true }
@@ -1314,6 +1311,7 @@ pub fn lfm3_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails {
     if np == 0 { fail GpuError { message: "the prompt has no tokens" } }
     if np > ctx.to_u64() { fail GpuError { message: "prompt of $np tokens exceeds --ctx $ctx" } }
     let gr = Lfm3Graph.open_with(g, m, ctx, kv_q8)?
+    if no_template { gr.set_no_template() }
     gr.set_eog(tok.eog)?
     let sampler = Sampler.new(sp)
     if sampling {

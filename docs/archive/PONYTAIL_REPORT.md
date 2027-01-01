@@ -3,7 +3,7 @@
 ## Provenance and method
 
 - Scope: git-tracked hand-written source and documentation in this repository.
-  W0 reference commit `b037f29`; final source commit `f073e18` (later
+  W0 reference commit `b037f29`; final source commit `faf179a` (later
   docs-only commits do not change source counts).
 - LOC definition: physical lines in git-tracked `.blood`, `.c`, `.h`, `.cpp`,
   `.hpp`, `.m`, `.mm`, `.metal`, `.cu`, `.cuh`, `.comp`, `.inc`, `.glsl`, `.py`,
@@ -53,9 +53,9 @@ Cyber FP16, 20/20 for official with `--kv-q8`, and 17/20 for Cyber with
   calibrated readouts and parsers; one cohesive module tied to oracle fixtures.
 - `src/vulkan_bridge.c`: 2,060 -> 2,075 LOC — complete `bc_*` Vulkan ABI,
   loader and kernel contracts in one C translation unit.
-- `src/cpu_bridge.c`: 1,933 -> 1,916 LOC — scalar CPU reference kernels for
+- `src/cpu_bridge.c`: 1,933 -> 1,919 LOC — scalar CPU reference kernels for
   parity and fallback builds.
-- `src/lfm3.blood`: 1,465 -> 1,428 LOC — LFM3 loader/graph, quantized KV,
+- `src/lfm3.blood`: 1,465 -> 1,426 LOC — LFM3 loader/graph, quantized KV,
   checkpoint export/import and BLAKE3 prefix cache.
 - `server/lfm3.blood`: 706 -> 714 LOC — LFM3 server request/streaming path.
 

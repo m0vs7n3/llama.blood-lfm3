@@ -83,6 +83,10 @@ Token behaviour vs FP16 (greedy, same oracle prompts as the parity suite):
 Six short greedy prompts and the 3,292-token `shared_3072` prompt (32 tokens) also match
 FP16 exactly with `--kv-q8`. `--json` reports `"kv_q8": true|false`.
 
+`--no-template` disables the recorded Vulkan decode-step template replay (diagnostics and
+regression tests); normal runs keep it enabled and replay once per split-K band
+(512/1536/4096 tokens, shared by the host and the decode attention shaders).
+
 ## Benchmarks: baseline vs Blood
 
 Apple M5, Vulkan, one GPU process at a time (e.g. under `flock`). Baseline = initial port
@@ -182,6 +186,7 @@ python3 tests/check_lfm3_parity.py MODEL BIN --oracle tests/oracle/oracle_offici
 python3 tests/check_lfm3_chat_oracle.py CYBER_MODEL BIN
 python3 tests/check_lfm3_template_crosscheck.py MODEL BIN
 python3 tests/check_lfm3_replay.py MODEL BIN
+python3 tests/check_lfm3_splitk_boundary.py MODEL BIN   # 380->540 token boundary: template/no-template, FP16/Q8
 python3 tests/check_lfm3_longctx.py MODEL BIN --ctx 4096 --n 8 --port 18095
 bash tests/check_lfm3_smoke.sh MODEL
 ```

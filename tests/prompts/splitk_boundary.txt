@@ -1,0 +1,16 @@
+You are one of eight coding agents working together on blood.cpp, an LLM inference engine written in the Blood language with Metal compute shaders for Apple M4. All eight agents share this context. Each agent receives its own task after the shared context. Read the code carefully, answer precisely, and refer to real function names.
+
+## Project plan (excerpt from docs/PLAN.md)
+
+### M5: Eight agents
+
+| Ticket | Files | Work |
+|---|---|---|
+| M5-T | `tests/check_agents.py`, `tests/prompts/shared_3072.txt`, `tests/prompts/suffixes.json`, `tests/expected/agents_3b.json` | The shared text is exactly 3,072 tokens with BOS. The 8 suffixes have 8 to 32 tokens, each a different length. Then frozen |
+| M5-1 | `src/scheduler.blood`, `src/scheduler_tests.blood`, `src/main.blood` | `blood_cpp agents MODEL --prefix FILE --suffixes FILE -n N [--json]` |
+
+- Prefill the shared text once. At step `s`, agent `a` receives `suffix[a][s]` while it has suffix tokens left, and its own last output after that.
+- Tokenize the shared text and each suffix separately. Add BOS only to the shared text.
+- Stop an agent on token 128001, 128008, or 128009, or at `-n`. A finished row keeps its slot with a frozen `tail_len`, and its output is ignored. With fewer than 8 agents, idle rows copy row 0.
+- `T` is the longest suffix plus `-n`, rounded up to a multiple of 64.
+- Verify: `bash tests/verify.sh m5`. Each agent
