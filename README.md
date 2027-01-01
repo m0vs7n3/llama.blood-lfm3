@@ -21,11 +21,11 @@ scheduler and tests remain in the tree; all new LFM3 code lives in `src/lfm3*.bl
   (`rms_norm + add_rms_norm`, `swiglu`, `ffn_gate + ffn_up`).
 - **Opt-in Q8_0 KV cache** (`--kv-q8`, Vulkan, head_dim 128): ~1.94× smaller KV, e.g.
   1,561 → 1,373 MiB peak RSS at 32K context.
-- **Streaming server.** OpenAI `/v1/chat/completions` (+ `/v1/models`) and Anthropic
-  `/v1/messages` (+ `/v1/messages/count_tokens`), incremental SSE, thinking exposed as
-  `reasoning_content` / `thinking` blocks, shared-prefix cache across requests
-  (token-identical to a fresh prefill), and a `/health` endpoint with architecture, ctx,
-  KV bytes and prefix-cache counters.
+- **Streaming server.** OpenAI `/v1/chat/completions`, `/v1/completions`,
+  `/v1/responses` (+ `/v1/models`) and Anthropic `/v1/messages`
+  (+ `/v1/messages/count_tokens`), incremental SSE, thinking exposed as
+  `reasoning_content` / `thinking` blocks or Responses reasoning items, shared-prefix
+  cache, and `/health` with architecture, ctx, KV bytes and prefix-cache counters.
 - **Built-in verification.** Greedy parity against saved llama.cpp oracles
   (`tests/oracle/`), template cross-check against BloodLFM, Cyber chat/tool oracle,
   long-context oracle, replay determinism, d1 fixture requests/answers

@@ -83,3 +83,25 @@ loophole surfaced 3 previously-hidden structural entries, now allowlisted (`find
 - Clean clone contains no weights, generated SPIR-V, binaries or local `HANDOFF/` files; tracked
   d1 fixtures/oracles are intentional and hashes match the local references.
 - Scanner findings 0, suppressed allowlist items reviewed (18).
+
+## Server API extensions (2027-01-01)
+
+CPU-only verification of `/v1/completions` and `/v1/responses` on branch
+`improve/server-api` at commit `e1fc57c` (no GPU/model runs were performed; memory was
+too tight for model e2e):
+- `blood check`: PASS.
+- `blood test src -k lfm3 -k d1 --release`: 16/16 PASS.
+- `blood test server -k "LFM3" --release`: 14/14 PASS (9 existing plus 5 new tests
+  covering request validation, non-stream/stream shapes, max-token fields, SSE event
+  order, and function-call output items).
+- `blood build bcpp.main --release` and `blood build llama_blood_server.main
+  --release`: PASS.
+- `bash tools/build_vulkan.sh`: 65 kernels PASS.
+- `python3 -m py_compile` on 34 tracked Python files: PASS.
+- `python3 tools/bullshit_scan.py --self-test` (22 fixture findings) and `--check`:
+  `findings=0 suppressed=18` (unchanged allowlist).
+The new routes reuse the existing request/generation/SSE path in both the LFM3 and
+generic engines; `/v1/chat/completions`, `/v1/messages`, `/v1/messages/count_tokens`,
+`/v1/models`, and `/health` keep their prior behavior. Model-backed e2e for the new
+endpoints remains unmeasured in this run (see the 2026-12-28 server e2e above for the
+existing routes).

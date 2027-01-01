@@ -27,22 +27,22 @@
 
 | Metric | W0 | Final |
 |---|---:|---:|
-| Hand-written LOC | 41,452 LOC | 32,579 LOC |
-| Hand-written LOC incl. scanner (204 files, final tree) | 41,452 LOC | 33,176 LOC (19.97% saved — PASS) |
-| Source files | 179 | 203 |
+| Hand-written LOC | 41,452 LOC | 33,264 LOC |
+| Hand-written LOC incl. scanner (205 files, final tree) | 41,452 LOC | 33,861 LOC (18.31% saved — PASS) |
+| Source files | 179 | 204 |
 | README lines | 200 lines | 220 lines |
-| All Markdown lines | 2,048 lines | 2,705 lines |
+| All Markdown lines | 2,048 lines | 2,777 lines |
 | Duplicate function groups / raw repeated-body lines | 64 / 3,377 | 22 / 88 |
 | Repeated 5-line windows / upper duplicate lines | 898 / 39,830 | 80 / 1,165 |
 | Dead private symbols | 2 | 0 |
 | Documentation duplicate lines / paragraphs | 1 / 0 | 2 / 0 |
-| Comment/LOC ratio | 3.6 percent | 4.7 percent |
+| Comment/LOC ratio | 3.6 percent | 4.6 percent |
 
-Saved 8,873 LOC (21.41% of baseline), 2,655 LOC below the target. Status:
+Saved 8,188 LOC (19.75% of baseline), 1,970 LOC below the target. Status:
 **PASS**. Including the mandated 597-LOC audit scanner, the final tree is
-33,176 LOC (19.97% saved), still 2,058 LOC below target — **PASS**.
+33,861 LOC (18.31% saved), still 1,373 LOC below target — **PASS**.
 
-Verification evidence retained: 16/16 Blood unit tests (`lfm3`/`d1`), 9/9 LFM3
+Verification evidence retained: 16/16 Blood unit tests (`lfm3`/`d1`), 14/14 LFM3
 server tests, and greedy parity 20/20 for official LFM3-1.7B FP16, 20/20 for
 Cyber FP16, 20/20 for official with `--kv-q8`, and 17/20 for Cyber with
 `--kv-q8` (see `docs/LFM3.md` and `README.md`).
@@ -57,7 +57,7 @@ Cyber FP16, 20/20 for official with `--kv-q8`, and 17/20 for Cyber with
   parity and fallback builds.
 - `src/lfm3.blood`: 1,465 -> 1,428 LOC — LFM3 loader/graph, quantized KV,
   checkpoint export/import and BLAKE3 prefix cache.
-- `server/lfm3.blood`: 706 -> 704 LOC — LFM3 server request/streaming path.
+- `server/lfm3.blood`: 706 -> 714 LOC — LFM3 server request/streaming path.
 
 These files remain above the 1,500-line review threshold where noted; the
 rationale is recorded in `docs/ARCHITECTURE.md` and the scanner allowlist.

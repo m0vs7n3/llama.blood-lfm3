@@ -4,8 +4,8 @@
   "provenance": {
     "method": "git-tracked hand-written source lines: .blood .c .h .cpp .hpp .m .mm .metal .cu .cuh .comp .inc .glsl .py .sh plus Makefile/CMakeLists.txt; excludes generated/vendored/assets/results/models/docs reference trees",
     "w0_commit": "b037f29",
-    "final_source_commit": "f073e18",
-    "measured_on": "2026-12-29",
+    "final_source_commit": "e1fc57c",
+    "measured_on": "2027-01-01",
     "w0_loc": 41452,
     "target_reduction_pct": 15,
     "inc_template_loc": 1301,
@@ -14,30 +14,30 @@
   },
   "loc": {
     "w0": 41452,
-    "final": 32579,
-    "saved": 8873,
-    "saved_pct": 21.41,
+    "final": 33264,
+    "saved": 8188,
+    "saved_pct": 19.75,
     "target_15pct_loc": 35234,
-    "below_target_loc": 2655,
+    "below_target_loc": 1970,
     "files_w0": 179,
-    "files_final": 203,
-    "final_including_scanner_loc": 33176,
-    "files_final_including_scanner": 204,
-    "saved_including_scanner_loc": 8276,
-    "saved_including_scanner_pct": 19.97,
-    "below_target_loc_including_scanner": 2058
+    "files_final": 204,
+    "final_including_scanner_loc": 33861,
+    "files_final_including_scanner": 205,
+    "saved_including_scanner_loc": 7591,
+    "saved_including_scanner_pct": 18.31,
+    "below_target_loc_including_scanner": 1373
   },
   "docs": {
     "readme_lines_w0": 200,
     "readme_lines_final": 220,
     "markdown_lines_w0": 2048,
-    "markdown_lines_final": 2705,
+    "markdown_lines_final": 2777,
     "doc_dup_lines_w0": 1,
     "doc_dup_paras_w0": 0,
     "doc_dup_lines_final": 2,
     "doc_dup_paras_final": 0,
     "comment_loc_pct_w0": 3.6,
-    "comment_loc_pct_final": 4.7
+    "comment_loc_pct_final": 4.6
   },
   "duplication": {
     "dup_function_groups_w0": 64,
@@ -75,12 +75,12 @@
     {
       "path": "server/lfm3.blood",
       "w0": 706,
-      "final": 704
+      "final": 714
     }
   ],
   "test_counts": {
     "blood_unit_lfm3_d1": "16/16",
-    "server_lfm3": "9/9",
+    "server_lfm3": "14/14",
     "parity_official_fp16": "20/20",
     "parity_cyber_fp16": "20/20",
     "parity_official_kv_q8": "20/20",
