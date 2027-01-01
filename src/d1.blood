@@ -2296,10 +2296,14 @@ pub fn d1_answers_json(qs: Vec<D1Question>, res: D1Result) -> str {
     s
 }
 
+pub fn d1_usage(prog: str) -> str {
+    "usage: $prog d1 MODEL --request FILE [--state TEXT | --state-file FILE] [--ctx N] [--set-size N] [--max-positions N]\n  Runs d1-2B decision inference in one packed forward pass per set and prints typed calibrated JSON answers.\n  Defaults: --ctx 4096, --set-size 16, --max-positions 256; --state/--state-file override request state."
+}
+
 /// CLI: `bcpp d1 MODEL --request FILE [--ctx N] [--set-size N] [--max-positions N]`.
-pub fn d1_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails { GpuError } {
-    let usage = "usage: blood_cpp d1 MODEL --request FILE [--state TEXT | --state-file FILE] [--ctx N] [--set-size N] [--max-positions N]\n  Runs d1-2B decision inference in one packed forward pass per set and prints typed calibrated JSON answers."
-    if args.len() < 2 { fail GpuError { message: usage } }
+pub fn d1_cmd(args: [str], prog: str) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails { GpuError, CliError } {
+    if args.len() < 2 { fail CliError { message: "d1 needs a MODEL path (run '$prog d1 --help')" } }
+    if args[1].starts_with("-") { fail CliError { message: "d1 needs a MODEL path before options, got ${args[1]} (run '$prog d1 --help')" } }
     let model_path = args[1].clone()
     let req_file: str = ""
     let have_req = false
@@ -2319,22 +2323,24 @@ pub fn d1_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails { G
             else if f == "--state" { state_arg = v; have_state_arg = true }
             else if f == "--state-file" { state_file = v; have_state_file = true }
             else if f == "--ctx" {
-                ctx = std.num.parse_u32(v) catch { _ => fail GpuError { message: "--ctx wants a number, got $v" } }
+                ctx = std.num.parse_u32(v) catch { _ => fail CliError { message: "--ctx wants a number, got $v" } }
             } else if f == "--set-size" {
-                set_size = std.num.parse_u64(v) catch { _ => fail GpuError { message: "--set-size wants a whole number, got $v" } }
+                set_size = std.num.parse_u64(v) catch { _ => fail CliError { message: "--set-size wants a whole number, got $v" } }
             } else if f == "--max-positions" {
-                max_positions = std.num.parse_u64(v) catch { _ => fail GpuError { message: "--max-positions wants a whole number, got $v" } }
+                max_positions = std.num.parse_u64(v) catch { _ => fail CliError { message: "--max-positions wants a whole number, got $v" } }
             } else {
-                fail GpuError { message: usage }
+                fail CliError { message: "unknown option $f for d1 (run '$prog d1 --help')" }
             }
             i += 1
         } else {
-            fail GpuError { message: usage }
+            fail CliError { message: "option $f needs a value or is unknown (run '$prog d1 --help')" }
         }
         i += 1
     }
-    if set_size == 0 || max_positions == 0 { fail GpuError { message: "set size and max positions must be positive" } }
-    if !have_req { fail GpuError { message: usage } }
+    if set_size == 0 || max_positions == 0 { fail CliError { message: "--set-size and --max-positions must be positive" } }
+    if ctx == 0 { fail CliError { message: "--ctx must be at least 1" } }
+    if have_state_arg && have_state_file { fail CliError { message: "d1 takes only one of --state or --state-file" } }
+    if !have_req { fail CliError { message: "d1 needs --request FILE" } }
     let state: std.json.Value = std.json.Value.Null
     let have_state = false
     let qs_v: std.json.Value = std.json.Value.Null

@@ -1,4 +1,4 @@
-/// The HTTP server. It is a separate binary, so the `blood_cpp` command line stays without `.Net`.
+/// The HTTP server. It is a separate binary, so the `bcpp` command line stays without `.Net`.
 /// The empty `ffi` block is needed: without it Blood refuses a layer that uses the GPU service.
 Package {
     name: "llama_blood_server"

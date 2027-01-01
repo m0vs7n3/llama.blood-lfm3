@@ -84,7 +84,7 @@ pub fn Model.open(g: Gpu, path: str) -> Model needs { GpuSys } fails { GpuError 
     }
 }
 
-/// The text `blood_cpp info` prints. Floats print as their `to_bits()` integers.
+/// The text `bcpp info` prints. Floats print as their `to_bits()` integers.
 pub fn Model.info_text(m: Model) -> str {
     let c = m.config
     let s: str = ""

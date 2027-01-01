@@ -1,7 +1,13 @@
 /// `llama-blood-server MODEL`: OpenAI and Anthropic chat APIs on 127.0.0.1.
 namespace llama_blood_server
 
-priv const USAGE: str = "usage: llama-blood-server MODEL [--port N] [--ctx N] [--tail N] [--agents N] [--chat-template NAME] [--no-think] [--allow-origin URL]... [--kv-cache-dir DIR] [--kv-cache-size GB]\n  --port 8080     port on 127.0.0.1, 0 picks a free one\n  --ctx 8192      most tokens in a prompt\n  --tail 1024     private tokens per request: the reply plus up to 256 tokens after the shared prefix\n  --agents 16     requests that run at once, 1 to 16\n  --no-think      Qwen3 answers without thinking first\n  --allow-origin  let web pages of this origin use the server\n  --kv-cache-dir  keep the K and V of prompts in DIR, made mode 0700, to read them back after a restart\n  --kv-cache-size 20  most GB (10^9 bytes) of files in DIR; the oldest go first"
+/// An invalid command line: printed as `error: ...` with exit status 2.
+pub struct CliError { pub message: str }
+
+priv fn usage(prog: str) -> str {
+    "usage: $prog MODEL [OPTIONS]\n  --port 8080           port on 127.0.0.1, 0 picks a free one\n  --ctx 8192            most tokens in a prompt (LFM3 caps at the model limit)\n  --no-think            Qwen3/LFM3 answer without thinking first\n  --allow-origin URL    let web pages of this origin use the server (repeatable)\n  --tail 1024           generic models only: private tokens per request\n  --agents 16           generic models only: requests that run at once, 1 to 16\n  --chat-template NAME  generic models only: llama3, chatml, or gemma\n  --kv-cache-dir DIR    generic models only: keep block KV cache in DIR (mode 0700)\n  --kv-cache-size 20    generic models only: most GB (10^9 bytes) of cache files\n\nLFM3 models use --port, --ctx, --no-think, and --allow-origin; the other flags are ignored with a warning.\nExit status: 0 on success, 1 on runtime failure, 2 on invalid arguments."
+}
+
 /// Largest request body.
 priv const MAX_BODY: u64 = 16_777_216
 
@@ -16,17 +22,19 @@ priv struct Flags {
     origins: Vec<str>
     kv_dir: str
     kv_gb: u32
+    seen: Vec<str>
 }
 
-priv fn number(flag: str, v: str, lo: u32, hi: u32) -> u32 fails { bcpp.GpuError } {
-    let n = std.num.parse_u32(v) catch { _ => fail bcpp.GpuError { message: "$flag wants a whole number, got $v" } }
-    if n < lo || n > hi { fail bcpp.GpuError { message: "$flag must be from $lo to $hi, got $n" } }
+priv fn number(flag: str, v: str, lo: u32, hi: u32) -> u32 fails { CliError } {
+    let n = std.num.parse_u32(v) catch { _ => fail CliError { message: "$flag wants a whole number, got $v" } }
+    if n < lo || n > hi { fail CliError { message: "$flag must be from $lo to $hi, got $n" } }
     n
 }
 
-priv fn parse_flags(args: [str]) -> Flags fails { bcpp.GpuError } {
-    if args.len() == 0 || args[0].starts_with("-") { fail bcpp.GpuError { message: USAGE } }
-    let f = Flags { model: args[0].clone(), port: 8080, ctx: 8192, tail: 1024, agents: 16, template: "", no_think: false, origins: [], kv_dir: "", kv_gb: 20 }
+priv fn parse_flags(args: [str], prog: str) -> Flags fails { CliError } {
+    if args.len() == 0 { fail CliError { message: "missing MODEL (run '$prog --help')" } }
+    if args[0].starts_with("-") { fail CliError { message: "MODEL must come before options, got ${args[0]} (run '$prog --help')" } }
+    let f = Flags { model: args[0].clone(), port: 8080, ctx: 8192, tail: 1024, agents: 16, template: "", no_think: false, origins: [], kv_dir: "", kv_gb: 20, seen: [] }
     let i: u64 = 1
     while i < args.len() {
         let a = args[i].clone()
@@ -35,9 +43,10 @@ priv fn parse_flags(args: [str]) -> Flags fails { bcpp.GpuError } {
             f.no_think = true
             continue
         }
-        if i >= args.len() { fail bcpp.GpuError { message: USAGE } }
+        if i >= args.len() { fail CliError { message: "option $a needs a value (run '$prog --help')" } }
         let v = args[i].clone()
         i += 1
+        f.seen.push(a.clone())
         match a {
             "--port" => f.port = number(a, v, 0, 65535)?.to_u16()
             "--ctx" => f.ctx = number(a, v, 16, 1_048_576)?
@@ -47,7 +56,7 @@ priv fn parse_flags(args: [str]) -> Flags fails { bcpp.GpuError } {
             "--allow-origin" => f.origins.push(v)
             "--kv-cache-dir" => f.kv_dir = v
             "--kv-cache-size" => f.kv_gb = number(a, v, 1, 1_000_000)?
-            _ => fail bcpp.GpuError { message: USAGE }
+            _ => fail CliError { message: "unknown option $a (run '$prog --help')" }
         }
     }
     f
@@ -126,17 +135,39 @@ priv fn serve(f: Flags) needs { bcpp.GpuSys, std.sys.Host } fails { bcpp.GpuErro
     }
 }
 
+priv fn say(text: str) -> u8 needs { std.sys.Stdio } {
+    let out = if text.ends_with("\n") { text.clone() } else { "$text\n" }
+    try { bcpp.write_out(out)?; 0u8 } catch {
+        bcpp.GpuError { .. } => { std.sys.Stdio.eprintln("error: cannot write to stdout"); 1u8 }
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, bcpp.GpuSys } {
+        let args = std.os.args()
+        let prog = bcpp.prog_name()
+        if args.len() == 0 { return say(usage(prog)) }
+        let first = args[0].clone()
+        if first == "--help" || first == "-h" || first == "help" { return say(usage(prog)) }
+        if first == "--version" || first == "-V" { return say("$prog ${bcpp.CLI_VERSION}\n") }
+        for i in 1u64..args.len() {
+            if args[i] == "--help" || args[i] == "-h" { return say(usage(prog)) }
+        }
         try {
-            let f = parse_flags(std.os.args())?
+            let f = parse_flags(args, prog)?
             if model_is_lfm3(f.model)? {
+                for opt in f.seen {
+                    if opt == "--tail" || opt == "--agents" || opt == "--chat-template" || opt == "--kv-cache-dir" || opt == "--kv-cache-size" {
+                        std.sys.Stdio.eprintln("llama-blood-server: warning: $opt is ignored for LFM3 models (generic models only)")
+                    }
+                }
                 serve_lfm3(f.model, f.ctx, f.no_think, f.port, f.origins)?
             } else {
                 serve(f)?
             }
             0u8
         } catch {
+            CliError { message } => { std.sys.Stdio.eprintln("error: $message"); 2u8 },
             bcpp.GpuError { message } => { std.sys.Stdio.eprintln("error: $message"); 1u8 },
             std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("error: cannot serve: $kind $path"); 1u8 },
             e => { std.sys.Stdio.eprintln("error: $e"); 1u8 },

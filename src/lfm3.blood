@@ -339,7 +339,7 @@ pub fn Lfm3Model.open(g: Gpu, path: str) -> Lfm3Model needs { GpuSys } fails { G
     }
 }
 
-/// The text `blood_cpp info` prints for an LFM3 model.
+/// The text `bcpp info` prints for an LFM3 model.
 pub fn Lfm3Model.info_text(m: Lfm3Model) -> str {
     let c = m.config
     let s: str = ""
@@ -1195,12 +1195,16 @@ priv fn lfm3_parse_tools_file(file: str) -> Vec<str> needs { std.sys.Fs } fails 
     out
 }
 
+pub fn lfm3_usage(prog: str) -> str {
+    "usage: $prog lfm3 MODEL (--prompt TEXT | --file FILE) -n N [--ctx N] [--chat] [--system TEXT] [--no-think] [--tools FILE] [--preserve-thinking] [--stop TEXT] [--temp T] [--top-k K] [--top-p P] [--min-p P] [--repeat-penalty R] [--repeat-last-n N] [--seed S] [--ignore-eos] [--json] [--kv-q8] [--no-template] [--cache-dir DIR] [--cache-limit N] [--cache-reserve N]\n  LFM3 generation on Vulkan; --ctx defaults to 4096 tokens. Raw prompts are greedy unless a sampling flag is given; --chat defaults to T=0.1, top-k 50, repeat penalty 1.1.\n  --system, --tools, --no-think, and --preserve-thinking need --chat. --kv-q8 uses an opt-in Q8_0 KV cache (Vulkan only, head_dim 128; 132 B vs 256 B per head/slot, ~1.94x smaller; default FP16).\n  --cache-dir enables the BLAKE3 SSD checkpoint cache (--cache-limit and --cache-reserve are bytes)."
+}
+
 /// LFM3-1.7B / LFM3-1.7B-Cyber generation CLI. Raw prompts are greedy unless a sampling flag is
 /// passed; --chat uses the exact Cyber ChatML/tool template and LFM3 sampling defaults
 /// (T=0.1, top_k=50, repeat=1.1) unless overridden.
-pub fn lfm3_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails { GpuError } {
-    let usage = "usage: blood_cpp lfm3 MODEL (--prompt TEXT | --file FILE) -n N [--ctx N] [--chat] [--system TEXT] [--no-think] [--tools FILE] [--preserve-thinking] [--stop TEXT] [--temp T] [--top-k K] [--top-p P] [--min-p P] [--repeat-penalty R] [--repeat-last-n N] [--seed S] [--ignore-eos] [--json] [--kv-q8] [--no-template] [--cache-dir DIR] [--cache-limit N] [--cache-reserve N]\n  LFM3 generation on Vulkan/CPU; --ctx defaults to 4096 tokens. Raw prompts are greedy unless a sampling flag is given; --chat defaults to T=0.1, top-k 50, repeat penalty 1.1. --kv-q8 uses an opt-in Q8_0 KV cache (Vulkan only, head_dim 128; 132 B vs 256 B per head/slot, ~1.94x smaller; default FP16). --cache-dir enables the BLAKE3 SSD checkpoint cache."
-    if args.len() < 2 { fail GpuError { message: usage } }
+pub fn lfm3_cmd(args: [str], prog: str) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails { GpuError, CliError } {
+    if args.len() < 2 { fail CliError { message: "lfm3 needs a MODEL path (run '$prog lfm3 --help')" } }
+    if args[1].starts_with("-") { fail CliError { message: "lfm3 needs a MODEL path before options, got ${args[1]} (run '$prog lfm3 --help')" } }
     let model_path = args[1].clone()
     let prompt: str = ""
     let file: str = ""
@@ -1246,52 +1250,57 @@ pub fn lfm3_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails {
             else if f == "--stop" { stops.push(v) }
             else if f == "--cache-dir" { cache_dir = v }
             else if f == "--cache-limit" {
-                cache_limit = std.num.parse_u64(v) catch { _ => fail GpuError { message: "--cache-limit wants a whole number, got $v" } }
+                cache_limit = std.num.parse_u64(v) catch { _ => fail CliError { message: "--cache-limit wants a whole number, got $v" } }
             } else if f == "--cache-reserve" {
-                cache_reserve = std.num.parse_u64(v) catch { _ => fail GpuError { message: "--cache-reserve wants a whole number, got $v" } }
+                cache_reserve = std.num.parse_u64(v) catch { _ => fail CliError { message: "--cache-reserve wants a whole number, got $v" } }
             } else if f == "-n" {
-                n = std.num.parse_u32(v) catch { _ => fail GpuError { message: "-n wants a number, got $v" } }
+                n = std.num.parse_u32(v) catch { _ => fail CliError { message: "-n wants a number, got $v" } }
                 have_n = true
             } else if f == "--ctx" {
-                ctx = std.num.parse_u32(v) catch { _ => fail GpuError { message: "--ctx wants a number, got $v" } }
+                ctx = std.num.parse_u32(v) catch { _ => fail CliError { message: "--ctx wants a number, got $v" } }
             } else if f == "--temp" {
-                sp.temperature = std.num.parse_f32(v) catch { _ => fail GpuError { message: "--temp wants a number, got $v" } }
+                sp.temperature = std.num.parse_f32(v) catch { _ => fail CliError { message: "--temp wants a number, got $v" } }
                 sampling_any = true
             } else if f == "--top-k" {
-                sp.top_k = std.num.parse_u32(v) catch { _ => fail GpuError { message: "--top-k wants a whole number, got $v" } }
+                sp.top_k = std.num.parse_u32(v) catch { _ => fail CliError { message: "--top-k wants a whole number, got $v" } }
                 sampling_any = true
             } else if f == "--top-p" {
-                sp.top_p = std.num.parse_f32(v) catch { _ => fail GpuError { message: "--top-p wants a number, got $v" } }
+                sp.top_p = std.num.parse_f32(v) catch { _ => fail CliError { message: "--top-p wants a number, got $v" } }
                 sampling_any = true
             } else if f == "--min-p" {
-                sp.min_p = std.num.parse_f32(v) catch { _ => fail GpuError { message: "--min-p wants a number, got $v" } }
+                sp.min_p = std.num.parse_f32(v) catch { _ => fail CliError { message: "--min-p wants a number, got $v" } }
                 sampling_any = true
             } else if f == "--repeat-penalty" {
-                sp.repeat_penalty = std.num.parse_f32(v) catch { _ => fail GpuError { message: "--repeat-penalty wants a number, got $v" } }
+                sp.repeat_penalty = std.num.parse_f32(v) catch { _ => fail CliError { message: "--repeat-penalty wants a number, got $v" } }
                 sampling_any = true
             } else if f == "--repeat-last-n" {
-                sp.repeat_last_n = std.num.parse_u32(v) catch { _ => fail GpuError { message: "--repeat-last-n wants a whole number, got $v" } }
+                sp.repeat_last_n = std.num.parse_u32(v) catch { _ => fail CliError { message: "--repeat-last-n wants a whole number, got $v" } }
                 sampling_any = true
             } else if f == "--seed" {
-                sp.seed = std.num.parse_u64(v) catch { _ => fail GpuError { message: "--seed wants a whole number, got $v" } }
+                sp.seed = std.num.parse_u64(v) catch { _ => fail CliError { message: "--seed wants a whole number, got $v" } }
                 sampling_any = true
                 have_seed = true
-            } else { fail GpuError { message: usage } }
+            } else { fail CliError { message: "unknown option $f for lfm3 (run '$prog lfm3 --help')" } }
             i += 1
-        } else { fail GpuError { message: usage } }
+        } else { fail CliError { message: "option $f needs a value or is unknown (run '$prog lfm3 --help')" } }
         i += 1
     }
-    if have_prompt == have_file || !have_n || n == 0 { fail GpuError { message: usage } }
+    if !have_prompt && !have_file { fail CliError { message: "lfm3 needs --prompt TEXT or --file FILE" } }
+    if have_prompt && have_file { fail CliError { message: "lfm3 takes only one of --prompt or --file" } }
+    if !have_n { fail CliError { message: "lfm3 needs -n N" } }
+    if n == 0 { fail CliError { message: "-n must be 1 or more" } }
+    if ctx == 0 { fail CliError { message: "LFM3 context must be at least 1 token" } }
     if (have_system || have_tools || no_think || preserve_thinking) && !chat {
-        fail GpuError { message: "--system, --tools, --no-think, and --preserve-thinking need --chat" }
+        fail CliError { message: "--system, --tools, --no-think, and --preserve-thinking need --chat" }
     }
     if !sampling_any && !chat { sp = SampleParams.greedy() }
-    if sp.temperature < 0.0f32 { fail GpuError { message: "--temp must be >= 0" } }
-    if sp.top_p <= 0.0f32 || sp.top_p > 1.0f32 { fail GpuError { message: "--top-p must be in (0, 1]" } }
-    if sp.min_p < 0.0f32 || sp.min_p > 1.0f32 { fail GpuError { message: "--min-p must be in [0, 1]" } }
-    if sp.repeat_penalty <= 0.0f32 { fail GpuError { message: "--repeat-penalty must be > 0" } }
+    if sp.temperature < 0.0f32 { fail CliError { message: "--temp must be >= 0" } }
+    if sp.top_p <= 0.0f32 || sp.top_p > 1.0f32 { fail CliError { message: "--top-p must be in (0, 1]" } }
+    if sp.min_p < 0.0f32 || sp.min_p > 1.0f32 { fail CliError { message: "--min-p must be in [0, 1]" } }
+    if sp.repeat_penalty <= 0.0f32 { fail CliError { message: "--repeat-penalty must be > 0" } }
     if !sp.is_plain_greedy() && !have_seed { sp.seed = std.perf.now_ns() }
     let sampling = !sp.is_plain_greedy()
+    let tool_defs: Vec<str> = if have_tools { lfm3_parse_tools_file(tools_file)? } else { [] }
     let text = if have_prompt { prompt } else { read_text_file(file)? }
     let g = Gpu.open()?
     let m = Lfm3Model.open(g, model_path)?
@@ -1302,7 +1311,6 @@ pub fn lfm3_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails {
         let msgs: Vec<ChatMsg> = []
         if have_system { msgs.push(ChatMsg { role: ChatRole.System, text: system.clone(), calls: [] }) }
         msgs.push(ChatMsg { role: ChatRole.User, text: text.clone(), calls: [] })
-        let tool_defs: Vec<str> = if have_tools { lfm3_parse_tools_file(tools_file)? } else { [] }
         ids = lfm3_chat_encode(tok, msgs, tool_defs, !no_think, preserve_thinking)?
     } else {
         ids = tok.encode(text, tok.add_bos)
