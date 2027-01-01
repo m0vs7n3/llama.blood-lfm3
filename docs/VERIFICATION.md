@@ -184,3 +184,27 @@ No model weights or GPU were used in this pass, so live model generation and
 model-backed server e2e for the new `/v1/health`, `/v1/models/{id}` and stricter
 parameter validation were not re-run here; those routes reuse the existing request
 and engine paths verified above and in the earlier server e2e section.
+
+## Request limits hardening (2027-01-01)
+
+CPU-only verification of defense-in-depth request validation on branch
+`improve/request-limits` (base `f445db8`; no GPU/model runs were performed):
+- `blood check`: ok.
+- `blood test src -k lfm3 -k d1 --release`: 18/18 PASS.
+- `blood test server -k "LFM3" --release`: 22/22 PASS (the prior 18 tests plus 4
+  new boundary tests covering message/content-part/tool/tool-call counts,
+  stop-string length, tool name/description/argument/JSON sizes, `/v1/responses`
+  instructions, and intact accepted fields).
+- `blood build bcpp.main --release -o bcpp` and
+  `blood build llama_blood_server.main --release -o llama-blood-server`: PASS.
+- `bash tools/build_vulkan.sh`: 65 kernels PASS.
+- `python3 -m py_compile` on 36 tracked Python files: PASS.
+- `python3 tools/bullshit_scan.py --self-test`: `self-test OK (22 fixture findings)`;
+  `python3 tools/bullshit_scan.py . --check`: `findings=0 suppressed=18`.
+- Hand-written source LOC: 34,286 (207 files; +275 from 34,011 at base) plus the
+  597-LOC scanner = 34,883 including scanner; still below the 35,234 target.
+  README remains 220 lines.
+
+No model weights or GPU were used, so model-backed server e2e for the new
+structural 400 responses was not re-run here; unit tests call the parsers
+directly and reuse the existing route error-envelope code.

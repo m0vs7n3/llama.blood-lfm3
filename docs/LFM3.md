@@ -237,12 +237,23 @@ requests). Returned `503` bodies use code `overloaded`. `--allow-origin` lets an
 allowed web origin call the unauthenticated local API, so use it only with origins
 you trust; put a local reverse proxy in front for remote access or authentication.
 
+Request structure is bounded as defense in depth (over-limit fields return `400` in the
+route's OpenAI/Anthropic error envelope; valid requests are unchanged): at most 1024
+messages per request (`input` items plus `instructions` on `/v1/responses`), 256
+content parts per message/array, 128 tools, 128 tool calls per assistant message
+(`tool_calls` or `tool_use` blocks), 16 stop strings of at most 1024 bytes each, tool
+or function names of at most 64 bytes, tool descriptions of at most 1024 bytes, tool
+call arguments JSON of at most 262144 bytes, tool-definition JSON printed into the
+prompt of at most 131072 bytes, and `/v1/responses` `instructions` of at most 131072
+bytes. Tool JSON serialization stops at its byte limit, and the stop filter holds at
+most one stop-string prefix (at most 1024 bytes).
+
 ## Verification
 
 ```sh
 blood check
 blood test src -k lfm3 -k d1 --release      # 18/18
-blood test server -k "LFM3" --release       # 18/18
+blood test server -k "LFM3" --release       # 22/22
 bash tests/check_cli_ux.sh                  # CLI help/exit-code checks (offline)
 python3 tests/check_lfm3_parity.py MODEL BIN --oracle tests/oracle/oracle_official_g10.json
 python3 tests/check_lfm3_chat_oracle.py CYBER_MODEL BIN

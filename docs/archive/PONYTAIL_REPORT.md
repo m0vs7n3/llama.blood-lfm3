@@ -3,7 +3,7 @@
 ## Provenance and method
 
 - Scope: git-tracked hand-written source and documentation in this repository.
-  W0 reference commit `b037f29`; final source commit `1c42d22` (later
+  W0 reference commit `b037f29`; final source commit `9fcc518` (later
   docs-only commits do not change source counts).
 - LOC definition: physical lines in git-tracked `.blood`, `.c`, `.h`, `.cpp`,
   `.hpp`, `.m`, `.mm`, `.metal`, `.cu`, `.cuh`, `.comp`, `.inc`, `.glsl`, `.py`,
@@ -27,22 +27,22 @@
 
 | Metric | W0 | Final |
 |---|---:|---:|
-| Hand-written LOC | 41,452 LOC | 34,011 LOC |
-| Hand-written LOC incl. scanner (208 files, final tree) | 41,452 LOC | 34,608 LOC (16.51% saved — PASS) |
+| Hand-written LOC | 41,452 LOC | 34,286 LOC |
+| Hand-written LOC incl. scanner (208 files, final tree) | 41,452 LOC | 34,883 LOC (15.85% saved — PASS) |
 | Source files | 179 | 207 |
 | README lines | 200 lines | 220 lines |
-| All Markdown lines | 2,048 lines | 2,969 lines |
+| All Markdown lines | 2,048 lines | 3,004 lines |
 | Duplicate function groups / raw repeated-body lines | 64 / 3,377 | 22 / 88 |
 | Repeated 5-line windows / upper duplicate lines | 898 / 39,830 | 80 / 1,165 |
 | Dead private symbols | 2 | 0 |
 | Documentation duplicate lines / paragraphs | 1 / 0 | 2 / 0 |
 | Comment/LOC ratio | 3.6 percent | 4.6 percent |
 
-Saved 7,441 LOC (17.95% of baseline), 1,223 LOC below the target. Status:
+Saved 7,166 LOC (17.29% of baseline), 948 LOC below the target. Status:
 **PASS**. Including the mandated 597-LOC audit scanner, the final tree is
-34,608 LOC (16.51% saved), still 626 LOC below target — **PASS**.
+34,883 LOC (15.85% saved), still 351 LOC below target — **PASS**.
 
-Verification evidence retained: 18/18 Blood unit tests (`lfm3`/`d1`), 18/18 LFM3
+Verification evidence retained: 18/18 Blood unit tests (`lfm3`/`d1`), 22/22 LFM3
 server tests, and greedy parity 20/20 for official LFM3-1.7B FP16, 20/20 for
 Cyber FP16, 20/20 for official with `--kv-q8`, and 17/20 for Cyber with
 `--kv-q8` (see `docs/LFM3.md` and `README.md`).

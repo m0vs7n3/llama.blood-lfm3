@@ -152,7 +152,7 @@ object (e.g. `{"risk":{"type":"choice","instructions":"…","criteria":{"disk":"
 ```sh
 blood check
 blood test src -k lfm3 -k d1 --release      # LFM3 + d1 unit tests (18/18)
-blood test server -k "LFM3" --release       # LFM3 server tests (18/18)
+blood test server -k "LFM3" --release       # LFM3 server tests (22/22)
 bash tests/check_cli_ux.sh                  # CLI help/usage exit codes (offline)
 python3 tests/check_lfm3_parity.py MODEL ./bcpp [--oracle oracle.json]   # vs llama-server
 python3 tests/check_lfm3_chat_oracle.py CYBER_MODEL ./bcpp               # embedded Cyber oracle
@@ -207,8 +207,8 @@ tests/fixtures/d1/                   d1 request fixtures with expected answers
   [`docs/LFM3.md`](docs/LFM3.md).
 - No bundled tokenizer/model weights; prompts are tokenised from GGUF metadata.
 - Server has no authentication or TLS, binds `127.0.0.1` only, has no queue timeout or
-  `Retry-After`, and `--allow-origin` exposes the unauthenticated local API to those
-  origins. LFM3 serves one request at a time (prefix reuse across sequential requests).
+  `Retry-After`, and `--allow-origin` exposes the unauthenticated local API; bodies are
+  capped at 16 MiB and request structure is bounded (see [`docs/LFM3.md`](docs/LFM3.md) Server limits). LFM3 serves one request at a time.
 
 ## Credits and license
 
